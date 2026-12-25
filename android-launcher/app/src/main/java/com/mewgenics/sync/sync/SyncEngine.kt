@@ -1,0 +1,461 @@
+package com.mewgenics.sync.sync
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.util.Base64
+import com.mewgenics.sync.ISaveFileService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.zip.Deflater
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+
+class SyncEngine(
+    private val context: Context,
+    private val prefs: SyncPrefs,
+) {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val sqliteHeader = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
+    private val maxZipBytes = (4.3 * 1024 * 1024).toInt()
+
+    fun getStagingDir(subName: String): File {
+        val base = context.externalCacheDir ?: context.cacheDir
+        val dir = File(base, "staging/$subName")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun clearDir(dir: File) {
+        if (dir.exists()) {
+            dir.listFiles()?.forEach { it.deleteRecursively() }
+        } else {
+            dir.mkdirs()
+        }
+    }
+
+    fun formatTimestamp(ms: Long): String {
+        if (ms <= 0L) return "—"
+        return SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date(ms))
+    }
+
+    suspend fun registerAccount(): String = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("${prefs.serverUrl}/api/auth/register")
+            .post(ByteArray(0).toRequestBody(null))
+            .build()
+
+        executeWithRetry(req) { body, code ->
+            val text = body.string()
+            if (code !in 200..299) throw SyncException("Не удалось создать профиль: HTTP $code")
+            val obj = JSONObject(text)
+            val token = obj.optString("token", "").trim()
+            if (token.isEmpty()) throw SyncException("Сервер не вернул токен")
+            prefs.token = token
+            token
+        }
+    }
+
+    suspend fun createPairCode(): Pair<String, Int> = withContext(Dispatchers.IO) {
+        ensureConfigured()
+        val req = Request.Builder()
+            .url("${prefs.serverUrl}/api/pair/create")
+            .header("Authorization", "Bearer ${prefs.token}")
+            .post(ByteArray(0).toRequestBody(null))
+            .build()
+
+        executeWithRetry(req) { body, code ->
+            val text = body.string()
+            if (code == 401) throw SyncException("Неверный токен доступа (401)")
+            if (code !in 200..299) throw SyncException("Ошибка создания кода: HTTP $code")
+            val obj = JSONObject(text)
+            val pairCode = obj.optString("code", "").trim()
+            val ttl = obj.optInt("expiresInSec", 600)
+            pairCode to ttl
+        }
+    }
+
+    suspend fun claimPairCode(rawCode: String): String = withContext(Dispatchers.IO) {
+        val cleaned = rawCode.replace(Regex("[\\s-]+"), "").trim()
+        if (!cleaned.matches(Regex("^\\d{6}$"))) {
+            throw SyncException("Введите 6-значный код")
+        }
+        val payload = JSONObject().put("code", cleaned).toString()
+        val req = Request.Builder()
+            .url("${prefs.serverUrl}/api/pair/claim")
+            .post(payload.toRequestBody("application/json".toMediaType()))
+            .build()
+
+        executeWithRetry(req) { body, code ->
+            val text = body.string()
+            if (code == 404) throw SyncException("Код не найден или уже истёк")
+            if (code !in 200..299) throw SyncException("Ошибка привязки: HTTP $code")
+            val token = JSONObject(text).optString("token", "").trim()
+            if (token.isEmpty()) throw SyncException("Сервер не вернул токен")
+            prefs.token = token
+            prefs.lastSyncedBundleSha256 = ""
+            token
+        }
+    }
+
+    suspend fun getMeta(): CloudMeta = withContext(Dispatchers.IO) {
+        ensureConfigured()
+        val req = Request.Builder()
+            .url("${prefs.serverUrl}/api/meta")
+            .header("Authorization", "Bearer ${prefs.token}")
+            .header("Cache-Control", "no-store")
+            .get()
+            .build()
+
+        executeWithRetry(req) { body, code ->
+            if (code == 401) throw SyncException("Неверный токен доступа (401)")
+            if (code !in 200..299) throw SyncException("Ошибка сервера: HTTP $code")
+            parseMetaJson(body.string())
+        }
+    }
+
+    suspend fun downloadZip(): ByteArray = withContext(Dispatchers.IO) {
+        ensureConfigured()
+        val req = Request.Builder()
+            .url("${prefs.serverUrl}/api/saves")
+            .header("Authorization", "Bearer ${prefs.token}")
+            .header("Cache-Control", "no-store")
+            .get()
+            .build()
+
+        executeWithRetry(req) { body, code ->
+            if (code == 401) throw SyncException("Неверный токен доступа (401)")
+            if (code == 404) throw SyncException("В облаке нет сохранений (404)")
+            if (code !in 200..299) throw SyncException("Ошибка скачивания: HTTP $code")
+            body.bytes()
+        }
+    }
+
+    suspend fun uploadZip(
+        zipBytes: ByteArray,
+        snapshot: LocalSnapshot,
+        expectedSha256: String? = null,
+        force: Boolean = false,
+    ): CloudMeta = withContext(Dispatchers.IO) {
+        ensureConfigured()
+        if (zipBytes.size > maxZipBytes) {
+            throw SyncException("Архив сейвов превышает лимит 4.3 МБ (${zipBytes.size} байт)")
+        }
+
+        val filesJson = JSONObject()
+        for ((name, info) in snapshot.files) {
+            val obj = JSONObject()
+            obj.put("sha256", info.sha256.lowercase())
+            obj.put("size", info.size)
+            obj.put("mtimeMs", info.mtimeMs)
+            filesJson.put(name, obj)
+        }
+        val filesMetaB64 = Base64.encodeToString(
+            filesJson.toString().toByteArray(Charsets.UTF_8),
+            Base64.NO_WRAP
+        )
+        val encodedDevice = URLEncoder.encode(prefs.deviceName, "UTF-8").replace("+", "%20")
+
+        val builder = Request.Builder()
+            .url("${prefs.serverUrl}/api/saves")
+            .header("Authorization", "Bearer ${prefs.token}")
+            .header("Content-Type", "application/zip")
+            .header("X-Device-Name", encodedDevice)
+            .header("X-Bundle-Sha256", snapshot.bundleSha256)
+            .header("X-Files-Meta", filesMetaB64)
+            .put(zipBytes.toRequestBody("application/zip".toMediaType()))
+
+        if (!expectedSha256.isNullOrBlank()) {
+            builder.header("X-Expected-Sha256", expectedSha256)
+        }
+        if (force) {
+            builder.header("X-Force", "true")
+        }
+
+        executeWithRetry(builder.build()) { body, code ->
+            val text = body.string()
+            if (code == 401) throw SyncException("Неверный токен доступа (401)")
+            if (code == 409) {
+                val serverMeta = try {
+                    val obj = JSONObject(text)
+                    parseMetaJson(obj.getJSONObject("serverMeta").toString())
+                } catch (_: Throwable) {
+                    CloudMeta(exists = false)
+                }
+                throw ConflictException("Конфликт версий в облаке", serverMeta)
+            }
+            if (code !in 200..299) throw SyncException("Ошибка загрузки: HTTP $code $text")
+            parseMetaJson(text)
+        }
+    }
+
+    fun scanLocalViaShizuku(service: ISaveFileService): LocalSnapshot {
+        val baseDir = prefs.baseDataDir
+        var savesDir = service.findSavesDir(baseDir) ?: ""
+        if (savesDir.isEmpty()) {
+            savesDir = "$baseDir/saves"
+        }
+        val raw = service.listSavFilesJson(savesDir) ?: "[]"
+        val arr = JSONArray(raw)
+        val files = linkedMapOf<String, SaveFileInfo>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.getJSONObject(i)
+            val name = obj.getString("name")
+            files[name] = SaveFileInfo(
+                name = name,
+                sha256 = obj.getString("sha256").lowercase(),
+                size = obj.getLong("size"),
+                mtimeMs = obj.getLong("mtimeMs"),
+            )
+        }
+        val bundleSha = SyncHash.computeBundleSha256(files)
+        return LocalSnapshot(savesDir = savesDir, files = files, bundleSha256 = bundleSha)
+    }
+
+    suspend fun performPull(
+        service: ISaveFileService,
+        savesDir: String,
+        cloudMeta: CloudMeta? = null,
+    ): LocalSnapshot = withContext(Dispatchers.IO) {
+        val meta = cloudMeta ?: getMeta()
+        if (!meta.exists) throw SyncException("В облаке пока нет сохранений")
+
+        val zipBytes = downloadZip()
+        val staging = getStagingDir("pull")
+        clearDir(staging)
+
+        val extracted = mutableListOf<File>()
+        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+            while (true) {
+                val entry: ZipEntry = zis.nextEntry ?: break
+                if (entry.isDirectory) continue
+                val cleanName = entry.name.replace("\\", "/")
+                if (cleanName.contains("/") || cleanName.contains("..")) {
+                    throw SyncException("Недопустимый путь в архиве: ${entry.name}")
+                }
+                if (!cleanName.lowercase().endsWith(".sav")) continue
+
+                val outFile = File(staging, cleanName)
+                FileOutputStream(outFile).use { fos ->
+                    zis.copyTo(fos)
+                }
+                extracted.add(outFile)
+                zis.closeEntry()
+            }
+        }
+
+        if (extracted.isEmpty()) {
+            throw SyncException("В скачанном архиве нет файлов *.sav")
+        }
+
+        // Validate every downloaded file as SQLite 3 before touching game folder
+        for (f in extracted) {
+            val (ok, reason) = validateSqliteFile(f)
+            if (!ok) {
+                clearDir(staging)
+                throw SyncException("Скачанный сейв повреждён: $reason")
+            }
+        }
+
+        val copied = service.copyStagingToSaves(staging.absolutePath, savesDir)
+        clearDir(staging)
+        if (!copied) {
+            throw SyncException("Не удалось записать сохранения в $savesDir через Shizuku")
+        }
+
+        val updated = scanLocalViaShizuku(service)
+        prefs.lastSyncedBundleSha256 = updated.bundleSha256
+        prefs.lastSyncAtMs = System.currentTimeMillis()
+        updated
+    }
+
+    suspend fun performPush(
+        service: ISaveFileService,
+        savesDir: String,
+        expectedSha256: String? = null,
+        force: Boolean = false,
+    ): Pair<LocalSnapshot, CloudMeta> = withContext(Dispatchers.IO) {
+        val staging = getStagingDir("push")
+        clearDir(staging)
+
+        val copied = service.copySavesToStaging(savesDir, staging.absolutePath)
+        if (!copied) {
+            clearDir(staging)
+            throw SyncException("Не удалось скопировать сохранения из $savesDir через Shizuku")
+        }
+
+        val savFiles = staging.listFiles()
+            ?.filter { it.isFile && it.name.lowercase().endsWith(".sav") }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+
+        if (savFiles.isEmpty()) {
+            clearDir(staging)
+            throw SyncException("В папке сохранений нет файлов *.sav")
+        }
+
+        val filesMap = linkedMapOf<String, SaveFileInfo>()
+        for (f in savFiles) {
+            val (ok, reason) = validateSqliteFile(f)
+            if (!ok) {
+                clearDir(staging)
+                throw SyncException("Проверка целостности не пройдена: $reason")
+            }
+            filesMap[f.name] = SaveFileInfo(
+                name = f.name,
+                sha256 = SyncHash.sha256File(f),
+                size = f.length(),
+                mtimeMs = f.lastModified(),
+            )
+        }
+
+        val snapshot = LocalSnapshot(
+            savesDir = savesDir,
+            files = filesMap,
+            bundleSha256 = SyncHash.computeBundleSha256(filesMap),
+        )
+
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            zos.setLevel(Deflater.DEFAULT_COMPRESSION)
+            for (f in savFiles) {
+                val entry = ZipEntry(f.name)
+                zos.putNextEntry(entry)
+                FileInputStream(f).use { fis -> fis.copyTo(zos) }
+                zos.closeEntry()
+            }
+        }
+        val zipBytes = baos.toByteArray()
+        clearDir(staging)
+
+        val serverMeta = uploadZip(zipBytes, snapshot, expectedSha256, force)
+        prefs.lastSyncedBundleSha256 = snapshot.bundleSha256
+        prefs.lastSyncAtMs = System.currentTimeMillis()
+        snapshot to serverMeta
+    }
+
+    fun validateSqliteFile(file: File): Pair<Boolean, String> {
+        if (!file.exists() || !file.isFile) return false to "Файл не найден: ${file.name}"
+        if (file.length() < 100L) return false to "Файл слишком мал: ${file.name}"
+
+        val header = ByteArray(16)
+        FileInputStream(file).use { fis ->
+            val read = fis.read(header)
+            if (read != 16 || !header.contentEquals(sqliteHeader)) {
+                return false to "Неверный заголовок SQLite 3: ${file.name}"
+            }
+        }
+
+        return try {
+            val db = SQLiteDatabase.openDatabase(
+                file.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            )
+            try {
+                db.rawQuery("PRAGMA quick_check", null).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val res = cursor.getString(0) ?: ""
+                        if (res.equals("ok", ignoreCase = true)) {
+                            true to "ok"
+                        } else {
+                            false to "PRAGMA quick_check=$res (${file.name})"
+                        }
+                    } else {
+                        false to "Пустой ответ quick_check (${file.name})"
+                    }
+                }
+            } finally {
+                db.close()
+            }
+        } catch (t: Throwable) {
+            false to "Ошибка SQLite ${file.name}: ${t.message}"
+        }
+    }
+
+    private fun parseMetaJson(raw: String): CloudMeta {
+        val obj = JSONObject(raw)
+        val exists = obj.optBoolean("exists", false)
+        if (!exists) return CloudMeta(exists = false)
+        val filesObj = obj.optJSONObject("files") ?: JSONObject()
+        val files = linkedMapOf<String, SaveFileInfo>()
+        val keys = filesObj.keys()
+        while (keys.hasNext()) {
+            val name = keys.next()
+            val f = filesObj.getJSONObject(name)
+            files[name] = SaveFileInfo(
+                name = name,
+                sha256 = f.optString("sha256", "").lowercase(),
+                size = f.optLong("size", 0L),
+                mtimeMs = f.optLong("mtimeMs", 0L),
+            )
+        }
+        return CloudMeta(
+            exists = true,
+            updatedAt = obj.optString("updatedAt", ""),
+            updatedAtMs = obj.optLong("updatedAtMs", 0L),
+            device = obj.optString("device", "Unknown"),
+            bundleSha256 = obj.optString("bundleSha256", "").lowercase(),
+            files = files,
+        )
+    }
+
+    private fun ensureConfigured() {
+        if (!prefs.isConfigured()) {
+            throw SyncException("Не указан URL сервера или SYNC_TOKEN в настройках")
+        }
+    }
+
+    private fun <T> executeWithRetry(
+        request: Request,
+        handler: (okhttp3.ResponseBody, Int) -> T,
+    ): T {
+        var lastErr: Throwable? = null
+        for (attempt in 0..2) {
+            try {
+                client.newCall(request).execute().use { resp ->
+                    if (resp.code in listOf(502, 503, 504) && attempt < 2) {
+                        Thread.sleep(700L * (attempt + 1))
+                        return@use
+                    }
+                    return handler(resp.body ?: "".toByteArray().let {
+                        okhttp3.ResponseBody.create(null, it)
+                    }, resp.code)
+                }
+            } catch (e: SyncException) {
+                throw e
+            } catch (e: ConflictException) {
+                throw e
+            } catch (t: Throwable) {
+                lastErr = t
+                if (attempt < 2) {
+                    Thread.sleep(700L * (attempt + 1))
+                } else {
+                    throw SyncException("Ошибка сети: ${t.message}", t)
+                }
+            }
+        }
+        throw SyncException("Ошибка сети: ${lastErr?.message}", lastErr)
+    }
+}

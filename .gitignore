@@ -1,0 +1,53 @@
+# Secrets & local configs
+.env
+.env.*
+!.env.example
+config.json
+sync_state.json
+*.jks
+*.keystore
+
+# Node.js & Vercel
+node_modules/
+.vercel/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.tsbuildinfo
+
+# Python & PyInstaller
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+pc-launcher/build/
+pc-launcher/dist/
+*.spec
+
+# Android & Gradle
+android-launcher/.gradle/
+android-launcher/build/
+android-launcher/app/build/
+android-launcher/local.properties
+.cxx/
+*.iml
+.idea/
+captures/
+*.hprof
+
+# Compiled binaries & game saves
+releases/
+*.exe
+*.apk
+*.aab
+*.sav
+*.savbackup
+
+# OS & editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+*.log

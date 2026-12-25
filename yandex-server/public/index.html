@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mewgenics Save Sync</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #111318;
+      --card: #1a1d24;
+      --border: #2c313d;
+      --text: #e8ecf4;
+      --muted: #98a2b3;
+      --accent: #7c5cff;
+      --accent-hover: #6a47ff;
+      --ok: #22c55e;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      justify-content: center;
+      padding: 32px 16px;
+    }
+    .wrap { width: 100%; max-width: 680px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      margin-bottom: 16px;
+    }
+    h1 { margin: 0 0 6px; font-size: 24px; }
+    .sub { color: var(--muted); font-size: 14px; margin: 0 0 18px; }
+    label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+    .row { display: flex; gap: 10px; }
+    input {
+      flex: 1;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #0f1116;
+      color: var(--text);
+      font-size: 14px;
+    }
+    button {
+      border: 0;
+      border-radius: 10px;
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      color: #fff;
+      background: var(--accent);
+      transition: background .15s;
+    }
+    button:hover { background: var(--accent-hover); }
+    button.secondary { background: #2c313d; }
+    button.secondary:hover { background: #373d4c; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .kv { display: grid; grid-template-columns: 150px 1fr; gap: 8px 12px; font-size: 14px; margin-top: 12px; }
+    .kv div:nth-child(odd) { color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; word-break: break-all; }
+    table { width: 100%; border-collapse: collapse; margin-top: 14px; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    .status { font-size: 13px; margin-top: 10px; min-height: 18px; }
+    .ok { color: var(--ok); }
+    .err { color: var(--err); }
+    .actions { display: flex; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Mewgenics Save Sync</h1>
+      <p class="sub">Yandex Cloud backend (работает в РФ без VPN). Статус облачного сохранения.</p>
+      <label for="token">Токен профиля (необязательно для пользователей лаунчера)</label>
+      <div class="row">
+        <input id="token" type="password" placeholder="Вставьте токен профиля..." />
+        <button id="refreshBtn">Проверить</button>
+      </div>
+      <div id="status" class="status"></div>
+    </div>
+
+    <div class="card" id="metaCard" style="display:none">
+      <div style="font-weight:600;font-size:16px">Актуальный сейв в облаке</div>
+      <div id="metaContent"></div>
+      <div class="actions">
+        <button id="downloadBtn" class="secondary" style="display:none">Скачать saves.zip</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const TOKEN_KEY = 'mewgenics_sync_token';
+    const tokenInput = document.getElementById('token');
+    const statusEl = document.getElementById('status');
+    const metaCard = document.getElementById('metaCard');
+    const metaContent = document.getElementById('metaContent');
+    const refreshBtn = document.getElementById('refreshBtn');
+    const downloadBtn = document.getElementById('downloadBtn');
+
+    tokenInput.value = localStorage.getItem(TOKEN_KEY) || '';
+
+    function setStatus(text, cls = '') {
+      statusEl.textContent = text;
+      statusEl.className = 'status ' + cls;
+    }
+
+    function formatSize(bytes) {
+      if (!bytes && bytes !== 0) return '-';
+      if (bytes < 1024) return bytes + ' Б';
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' КБ';
+      return (bytes / (1024 * 1024)).toFixed(2) + ' МБ';
+    }
+
+    function formatDate(iso) {
+      try {
+        return new Date(iso).toLocaleString('ru-RU');
+      } catch {
+        return iso;
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    async function loadMeta() {
+      const token = tokenInput.value.trim();
+      if (!token) {
+        setStatus('Введите токен профиля', 'err');
+        return;
+      }
+      localStorage.setItem(TOKEN_KEY, token);
+      refreshBtn.disabled = true;
+      setStatus('Загрузка...');
+      try {
+        const res = await fetch('/api/meta', {
+          headers: { Authorization: 'Bearer ' + token },
+          cache: 'no-store'
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.message || ('HTTP ' + res.status));
+        }
+        const meta = await res.json();
+        metaCard.style.display = 'block';
+        if (!meta.exists) {
+          metaContent.innerHTML = '<p class="sub" style="margin:10px 0 0">В облаке пока нет загруженных сохранений.</p>';
+          downloadBtn.style.display = 'none';
+          setStatus('Подключено (облако пустое)', 'ok');
+          return;
+        }
+        const files = Object.entries(meta.files || {});
+        const rows = files.map(([name, info]) => `
+          <tr>
+            <td class="mono">${escapeHtml(name)}</td>
+            <td>${formatSize(info.size)}</td>
+            <td class="mono">${escapeHtml((info.sha256 || '').slice(0, 12))}…</td>
+          </tr>`).join('');
+        metaContent.innerHTML = `
+          <div class="kv">
+            <div>Устройство</div><div>${escapeHtml(meta.device || 'unknown')}</div>
+            <div>Обновлено</div><div>${escapeHtml(formatDate(meta.updatedAt))}</div>
+            <div>Bundle SHA-256</div><div class="mono">${escapeHtml(meta.bundleSha256 || '-')}</div>
+          </div>
+          <table>
+            <thead><tr><th>Файл</th><th>Размер</th><th>SHA-256</th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="3">Нет файлов</td></tr>'}</tbody>
+          </table>`;
+        downloadBtn.style.display = 'inline-block';
+        setStatus('Данные обновлены', 'ok');
+      } catch (e) {
+        metaCard.style.display = 'none';
+        setStatus('Ошибка: ' + e.message, 'err');
+      } finally {
+        refreshBtn.disabled = false;
+      }
+    }
+
+    async function downloadZip() {
+      const token = tokenInput.value.trim();
+      if (!token) return;
+      downloadBtn.disabled = true;
+      setStatus('Скачивание saves.zip...');
+      try {
+        const res = await fetch('/api/saves', {
+          headers: { Authorization: 'Bearer ' + token },
+          redirect: 'follow',
+          cache: 'no-store'
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'saves.zip';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        setStatus('saves.zip скачан', 'ok');
+      } catch (e) {
+        setStatus('Ошибка скачивания: ' + e.message, 'err');
+      } finally {
+        downloadBtn.disabled = false;
+      }
+    }
+
+    refreshBtn.addEventListener('click', loadMeta);
+    downloadBtn.addEventListener('click', downloadZip);
+    tokenInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') loadMeta(); });
+    if (tokenInput.value) loadMeta();
+  </script>
+</body>
+</html>

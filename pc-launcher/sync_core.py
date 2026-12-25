@@ -26,7 +26,8 @@ CRACKED_STEAM_ID = "76561197960271872"
 
 SQLITE_HEADER = b"SQLite format 3\x00"
 ZIP_MAGIC = b"PK\x03\x04"
-MAX_ZIP_SIZE = int(4.3 * 1024 * 1024)
+DIRECT_UPLOAD_LIMIT = 1_700_000
+MAX_ZIP_SIZE = 25 * 1024 * 1024
 
 
 def get_app_data_dir() -> Path:
@@ -298,7 +299,7 @@ def pack_saves_zip(saves_dir: str | Path, snapshot: LocalSnapshot | None = None)
             zf.write(fpath, arcname=name)
     data = buf.getvalue()
     if len(data) > MAX_ZIP_SIZE:
-        raise ValueError(f"Архив сейвов превышает лимит 4.3 МБ ({len(data)} байт)")
+        raise ValueError(f"Архив сейвов превышает лимит 25 МБ ({len(data)} байт)")
     return data, snap
 
 
@@ -461,6 +462,63 @@ class SyncClient:
             raise SyncError(f"Ошибка скачивания сейва: HTTP {resp.status_code} {resp.text[:200]}")
         return resp.content
 
+    def _upload_presigned(
+        self,
+        zip_bytes: bytes,
+        snapshot: LocalSnapshot,
+        expected_sha256: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any] | None:
+        """Two-step upload via presigned S3 PUT URL (Yandex Cloud). Returns None if server returns 404."""
+        req_payload: dict[str, Any] = {"size": len(zip_bytes), "force": force}
+        if expected_sha256:
+            req_payload["expectedSha256"] = expected_sha256
+        resp = self._request_with_retry("POST", "/api/saves/upload-url", json=req_payload)
+        if resp.status_code == 404:
+            return None
+        if resp.status_code == 401:
+            raise SyncError("Неверный токен доступа (401)")
+        if resp.status_code == 409:
+            data = resp.json() if resp.content else {}
+            raise ConflictError("Конфликт версий в облаке", data.get("serverMeta") or {})
+        if not resp.ok:
+            raise SyncError(f"Ошибка получения ссылки загрузки: HTTP {resp.status_code} {resp.text[:200]}")
+
+        upload_url = str((resp.json() or {}).get("uploadUrl") or "").strip()
+        if not upload_url:
+            raise SyncError("Сервер не вернул uploadUrl")
+
+        try:
+            # IMPORTANT: Do NOT send Authorization header to S3 presigned URL
+            put_resp = requests.put(
+                upload_url,
+                data=zip_bytes,
+                headers={"Content-Type": "application/zip"},
+                timeout=max(self.timeout, 60.0),
+            )
+        except requests.RequestException as e:
+            raise SyncError(f"Ошибка прямой загрузки в хранилище: {e}") from e
+        if not put_resp.ok:
+            raise SyncError(f"Ошибка прямой загрузки в хранилище: HTTP {put_resp.status_code}")
+
+        commit_payload: dict[str, Any] = {
+            "device": self.device_name,
+            "bundleSha256": snapshot.bundle_sha256,
+            "files": snapshot.files,
+            "force": force,
+        }
+        if expected_sha256:
+            commit_payload["expectedSha256"] = expected_sha256
+        commit_resp = self._request_with_retry("POST", "/api/saves/commit", json=commit_payload)
+        if commit_resp.status_code == 401:
+            raise SyncError("Неверный токен доступа (401)")
+        if commit_resp.status_code == 409:
+            data = commit_resp.json() if commit_resp.content else {}
+            raise ConflictError("Конфликт версий в облаке", data.get("serverMeta") or {})
+        if not commit_resp.ok:
+            raise SyncError(f"Ошибка фиксации загрузки: HTTP {commit_resp.status_code} {commit_resp.text[:200]}")
+        return commit_resp.json()
+
     def upload_saves(
         self,
         zip_bytes: bytes,
@@ -468,6 +526,12 @@ class SyncClient:
         expected_sha256: str | None = None,
         force: bool = False,
     ) -> dict[str, Any]:
+        # Large archives go straight to S3 presigned URL when supported (e.g. Yandex Cloud)
+        if len(zip_bytes) > DIRECT_UPLOAD_LIMIT:
+            res = self._upload_presigned(zip_bytes, snapshot, expected_sha256=expected_sha256, force=force)
+            if res is not None:
+                return res
+
         files_meta_json = json.dumps(snapshot.files, separators=(",", ":"), ensure_ascii=False)
         files_meta_b64 = base64.b64encode(files_meta_json.encode("utf-8")).decode("ascii")
         headers = {
@@ -482,6 +546,10 @@ class SyncClient:
             headers["X-Force"] = "true"
 
         resp = self._request_with_retry("PUT", "/api/saves", data=zip_bytes, headers=headers)
+        if resp.status_code == 413:
+            res = self._upload_presigned(zip_bytes, snapshot, expected_sha256=expected_sha256, force=force)
+            if res is not None:
+                return res
         if resp.status_code == 401:
             raise SyncError("Неверный токен доступа (401)")
         if resp.status_code == 409:

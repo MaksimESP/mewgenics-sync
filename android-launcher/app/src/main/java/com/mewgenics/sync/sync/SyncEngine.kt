@@ -38,7 +38,8 @@ class SyncEngine(
         .build()
 
     private val sqliteHeader = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
-    private val maxZipBytes = (4.3 * 1024 * 1024).toInt()
+    private val directUploadLimitBytes = 1_700_000
+    private val maxZipBytes = 25 * 1024 * 1024
 
     fun getStagingDir(subName: String): File {
         val base = context.externalCacheDir ?: context.cacheDir
@@ -152,6 +153,94 @@ class SyncEngine(
         }
     }
 
+    private fun tryUploadPresigned(
+        zipBytes: ByteArray,
+        snapshot: LocalSnapshot,
+        expectedSha256: String?,
+        force: Boolean,
+    ): CloudMeta? {
+        val urlReqBody = JSONObject()
+            .put("size", zipBytes.size)
+            .put("force", force)
+        if (!expectedSha256.isNullOrBlank()) {
+            urlReqBody.put("expectedSha256", expectedSha256)
+        }
+        val urlReq = Request.Builder()
+            .url("${prefs.serverUrl}/api/saves/upload-url")
+            .header("Authorization", "Bearer ${prefs.token}")
+            .post(urlReqBody.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        val uploadUrl = executeWithRetry(urlReq) { body, code ->
+            val text = body.string()
+            if (code == 404) return@executeWithRetry null
+            if (code == 401) throw SyncException("Неверный токен доступа (401)")
+            if (code == 409) {
+                val serverMeta = try {
+                    parseMetaJson(JSONObject(text).getJSONObject("serverMeta").toString())
+                } catch (_: Throwable) {
+                    CloudMeta(exists = false)
+                }
+                throw ConflictException("Конфликт версий в облаке", serverMeta)
+            }
+            if (code !in 200..299) throw SyncException("Ошибка получения uploadUrl: HTTP $code $text")
+            JSONObject(text).optString("uploadUrl", "").trim().ifEmpty {
+                throw SyncException("Сервер не вернул uploadUrl")
+            }
+        } ?: return null
+
+        // Direct PUT to S3 presigned URL without Authorization header
+        val s3PutReq = Request.Builder()
+            .url(uploadUrl)
+            .header("Content-Type", "application/zip")
+            .put(zipBytes.toRequestBody("application/zip".toMediaType()))
+            .build()
+        client.newCall(s3PutReq).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw SyncException("Ошибка прямой загрузки в хранилище: HTTP ${resp.code}")
+            }
+        }
+
+        val filesJson = JSONObject()
+        for ((name, info) in snapshot.files) {
+            filesJson.put(
+                name,
+                JSONObject()
+                    .put("sha256", info.sha256.lowercase())
+                    .put("size", info.size)
+                    .put("mtimeMs", info.mtimeMs)
+            )
+        }
+        val commitBody = JSONObject()
+            .put("device", prefs.deviceName)
+            .put("bundleSha256", snapshot.bundleSha256)
+            .put("files", filesJson)
+            .put("force", force)
+        if (!expectedSha256.isNullOrBlank()) {
+            commitBody.put("expectedSha256", expectedSha256)
+        }
+        val commitReq = Request.Builder()
+            .url("${prefs.serverUrl}/api/saves/commit")
+            .header("Authorization", "Bearer ${prefs.token}")
+            .post(commitBody.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        return executeWithRetry(commitReq) { body, code ->
+            val text = body.string()
+            if (code == 401) throw SyncException("Неверный токен доступа (401)")
+            if (code == 409) {
+                val serverMeta = try {
+                    parseMetaJson(JSONObject(text).getJSONObject("serverMeta").toString())
+                } catch (_: Throwable) {
+                    CloudMeta(exists = false)
+                }
+                throw ConflictException("Конфликт версий в облаке", serverMeta)
+            }
+            if (code !in 200..299) throw SyncException("Ошибка фиксации загрузки: HTTP $code $text")
+            parseMetaJson(text)
+        }
+    }
+
     suspend fun uploadZip(
         zipBytes: ByteArray,
         snapshot: LocalSnapshot,
@@ -160,7 +249,12 @@ class SyncEngine(
     ): CloudMeta = withContext(Dispatchers.IO) {
         ensureConfigured()
         if (zipBytes.size > maxZipBytes) {
-            throw SyncException("Архив сейвов превышает лимит 4.3 МБ (${zipBytes.size} байт)")
+            throw SyncException("Архив сейвов превышает лимит 25 МБ (${zipBytes.size} байт)")
+        }
+
+        if (zipBytes.size > directUploadLimitBytes) {
+            val presigned = tryUploadPresigned(zipBytes, snapshot, expectedSha256, force)
+            if (presigned != null) return@withContext presigned
         }
 
         val filesJson = JSONObject()
@@ -193,8 +287,9 @@ class SyncEngine(
             builder.header("X-Force", "true")
         }
 
-        executeWithRetry(builder.build()) { body, code ->
+        val directRes = executeWithRetry(builder.build()) { body, code ->
             val text = body.string()
+            if (code == 413) return@executeWithRetry null
             if (code == 401) throw SyncException("Неверный токен доступа (401)")
             if (code == 409) {
                 val serverMeta = try {
@@ -208,6 +303,10 @@ class SyncEngine(
             if (code !in 200..299) throw SyncException("Ошибка загрузки: HTTP $code $text")
             parseMetaJson(text)
         }
+
+        if (directRes != null) return@withContext directRes
+        tryUploadPresigned(zipBytes, snapshot, expectedSha256, force)
+            ?: throw SyncException("Сервер отклонил большой файл (413) и не поддерживает presigned upload")
     }
 
     fun scanLocalViaShizuku(service: ISaveFileService): LocalSnapshot {

@@ -63,9 +63,47 @@ def make_mock_handler(state: dict):
                     return
                 self._send_json(200, {"token": tok})
                 return
+            if self.path == "/api/saves/upload-url":
+                res = self._resolve_ns()
+                if not res:
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                port = self.server.server_port
+                self._send_json(200, {"uploadUrl": f"http://127.0.0.1:{port}/mock-s3-put/{res[1]}", "expiresInSec": 120})
+                return
+            if self.path == "/api/saves/commit":
+                res = self._resolve_ns()
+                if not res:
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                ln = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(ln).decode("utf-8"))
+                store = state["users"][res[1]]
+                assert store.get("zip", b"").startswith(b"PK\x03\x04"), "Missing uploaded zip before commit"
+                meta = {
+                    "exists": True,
+                    "version": 1,
+                    "updatedAt": "2026-12-25T12:00:00.000Z",
+                    "updatedAtMs": 1798200000000,
+                    "device": body.get("device", "PC"),
+                    "bundleSha256": body["bundleSha256"],
+                    "files": body["files"],
+                }
+                store["meta"] = meta
+                self._send_json(200, meta)
+                return
             self._send_json(404, {"error": "not_found"})
 
         def do_GET(self):
+            if self.path.startswith("/mock-s3-get/"):
+                key = self.path.split("/mock-s3-get/", 1)[1]
+                data = state["users"][key]["zip"]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             res = self._resolve_ns()
             if not res:
                 self._send_json(401, {"error": "unauthorized"})
@@ -79,6 +117,11 @@ def make_mock_handler(state: dict):
                 if not data:
                     self._send_json(404, {"error": "not_found"})
                     return
+                if store.get("use_redirect"):
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/mock-s3-get/{res[1]}")
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/zip")
                 self.send_header("Content-Length", str(len(data)))
@@ -88,6 +131,14 @@ def make_mock_handler(state: dict):
             self._send_json(404, {"error": "not_found"})
 
         def do_PUT(self):
+            if self.path.startswith("/mock-s3-put/"):
+                assert "Authorization" not in self.headers, "S3 presigned PUT must NOT send Authorization header"
+                key = self.path.split("/mock-s3-put/", 1)[1]
+                length = int(self.headers.get("Content-Length") or "0")
+                state["users"][key]["zip"] = self.rfile.read(length)
+                self.send_response(200)
+                self.end_headers()
+                return
             res = self._resolve_ns()
             if not res:
                 self._send_json(401, {"error": "unauthorized"})
@@ -206,6 +257,20 @@ def run_tests():
                 bad.write_bytes(b"NOT A SQLITE DATABASE AT ALL" * 10)
                 ok_bad, _ = sync_core.validate_sqlite_file(bad)
                 assert not ok_bad
+
+                # 6. Presigned S3 upload (simulated large file threshold) + 302 redirect download
+                big_zip = b"PK\x03\x04" + b"x" * 200
+                orig_limit = sync_core.DIRECT_UPLOAD_LIMIT
+                try:
+                    sync_core.DIRECT_UPLOAD_LIMIT = 50
+                    meta_p = client.upload_saves(big_zip, snap, force=True)
+                    assert meta_p["bundleSha256"] == snap.bundle_sha256
+                finally:
+                    sync_core.DIRECT_UPLOAD_LIMIT = orig_limit
+
+                state["users"][tok]["use_redirect"] = True
+                downloaded_p = client.download_saves()
+                assert downloaded_p == big_zip, "302 redirect download must return exact ZIP bytes"
 
         print("ALL PC SYNC TESTS PASSED!")
     finally:

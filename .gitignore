@@ -45,6 +45,12 @@ releases/
 *.sav
 *.savbackup
 
+# Yandex Cloud build artifacts
+yandex-server/dist/
+yandex-server/function.zip
+yandex-server/openapi.yaml
+yandex-server/.yc-*
+
 # OS & editors
 .DS_Store
 Thumbs.db

@@ -12,9 +12,14 @@ from typing import Any
 
 import customtkinter as ctk
 
+from i18n import tr
 from sync_core import (
-    DEFAULT_SERVER_URL,
+    GLOBAL_SERVER_URL,
+    PRESET_CUSTOM,
+    PRESET_GLOBAL,
+    PRESET_RU,
     STEAM_RUN_URI,
+    YANDEX_SERVER_URL,
     ConflictError,
     LocalSnapshot,
     SyncClient,
@@ -23,6 +28,7 @@ from sync_core import (
     detect_all_saves_dirs,
     detect_default_paths,
     format_timestamp,
+    get_active_token,
     latest_mtime_ms,
     load_config,
     load_state,
@@ -30,16 +36,16 @@ from sync_core import (
     perform_push,
     pre_launch_sync,
     register_new_account,
+    resolve_language,
+    resolve_server_url,
     save_config,
     save_state,
     scan_saves,
+    set_active_token,
 )
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
-
-MODE_STEAM_LABEL = "По умолчанию (Steam)"
-MODE_CUSTOM_LABEL = "На свой выбор"
 
 
 def is_process_running(exe_name: str) -> bool:
@@ -58,9 +64,9 @@ def is_process_running(exe_name: str) -> bool:
 
 
 class ConflictDialog(ctk.CTkToplevel):
-    def __init__(self, parent: ctk.CTk, local_snap: LocalSnapshot, cloud_meta: dict[str, Any]):
+    def __init__(self, parent: ctk.CTk, lang: str, local_snap: LocalSnapshot, cloud_meta: dict[str, Any]):
         super().__init__(parent)
-        self.title("Конфликт сохранений")
+        self.title(tr(lang, "conflict_title"))
         self.geometry("500x340")
         self.resizable(False, False)
         self.result = "skip"
@@ -72,30 +78,31 @@ class ConflictDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             frame,
-            text="Локальный и облачный сейвы отличаются",
+            text=tr(lang, "conflict_heading"),
             font=ctk.CTkFont(size=17, weight="bold"),
         ).pack(anchor="w", padx=16, pady=(16, 6))
 
         ctk.CTkLabel(
             frame,
-            text="Выберите, какую версию использовать перед запуском игры:",
+            text=tr(lang, "conflict_sub"),
             text_color="#98a2b3",
             font=ctk.CTkFont(size=13),
         ).pack(anchor="w", padx=16, pady=(0, 12))
 
-        local_files = ", ".join(sorted(local_snap.files.keys())) or "нет файлов"
-        cloud_files = ", ".join(sorted((cloud_meta.get("files") or {}).keys())) or "нет файлов"
+        local_files = ", ".join(sorted(local_snap.files.keys())) or tr(lang, "no_files")
+        cloud_files = ", ".join(sorted((cloud_meta.get("files") or {}).keys())) or tr(lang, "no_files")
 
         info_box = ctk.CTkFrame(frame, fg_color="#111318", corner_radius=10)
         info_box.pack(fill="x", padx=16, pady=(0, 14))
 
         ctk.CTkLabel(
             info_box,
-            text=(
-                f"💻 Локально (этот ПК):\n"
-                f"   Изменён: {format_timestamp(latest_mtime_ms(local_snap))}\n"
-                f"   Файлы: {local_files}\n"
-                f"   SHA-256: {local_snap.bundle_sha256[:12]}…"
+            text=tr(
+                lang,
+                "conflict_local_box",
+                ts=format_timestamp(latest_mtime_ms(local_snap)),
+                files=local_files,
+                sha=local_snap.bundle_sha256[:12],
             ),
             justify="left",
             font=ctk.CTkFont(size=12),
@@ -103,11 +110,13 @@ class ConflictDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             info_box,
-            text=(
-                f"☁️ Облако ({cloud_meta.get('device', 'неизвестно')}):\n"
-                f"   Обновлён: {format_timestamp(cloud_meta)}\n"
-                f"   Файлы: {cloud_files}\n"
-                f"   SHA-256: {str(cloud_meta.get('bundleSha256') or '')[:12]}…"
+            text=tr(
+                lang,
+                "conflict_cloud_box",
+                device=cloud_meta.get("device", "?"),
+                ts=format_timestamp(cloud_meta),
+                files=cloud_files,
+                sha=str(cloud_meta.get("bundleSha256") or "")[:12],
             ),
             justify="left",
             font=ctk.CTkFont(size=12),
@@ -118,7 +127,7 @@ class ConflictDialog(ctk.CTkToplevel):
 
         ctk.CTkButton(
             btn_row,
-            text="Скачать с облака",
+            text=tr(lang, "btn_conflict_download"),
             fg_color="#7c5cff",
             hover_color="#6a47ff",
             command=lambda: self._pick("download"),
@@ -126,7 +135,7 @@ class ConflictDialog(ctk.CTkToplevel):
 
         ctk.CTkButton(
             btn_row,
-            text="Загрузить локальный",
+            text=tr(lang, "btn_conflict_upload"),
             fg_color="#2563eb",
             hover_color="#1d4ed8",
             command=lambda: self._pick("upload"),
@@ -134,7 +143,7 @@ class ConflictDialog(ctk.CTkToplevel):
 
         ctk.CTkButton(
             btn_row,
-            text="Без синка",
+            text=tr(lang, "btn_conflict_skip"),
             fg_color="#374151",
             hover_color="#4b5563",
             command=lambda: self._pick("skip"),
@@ -151,7 +160,8 @@ class PairDialog(ctk.CTkToplevel):
     def __init__(self, parent: "MewgenicsLauncherApp"):
         super().__init__(parent)
         self.app = parent
-        self.title("Связать устройство")
+        self.lang = resolve_language(parent.config_data)
+        self.title(tr(self.lang, "pair_title"))
         self.geometry("460x400")
         self.resizable(False, False)
         self.transient(parent)
@@ -162,21 +172,20 @@ class PairDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             frame,
-            text="Синхронизация без ключей",
+            text=tr(self.lang, "pair_heading"),
             font=ctk.CTkFont(size=18, weight="bold"),
         ).pack(anchor="w", padx=16, pady=(16, 4))
 
         ctk.CTkLabel(
             frame,
-            text="Свяжите ПК и телефон одноразовым 6-значным кодом.",
+            text=tr(self.lang, "pair_sub"),
             text_color="#98a2b3",
             font=ctk.CTkFont(size=12),
         ).pack(anchor="w", padx=16, pady=(0, 12))
 
-        # Section 1: Generate code
         s1 = ctk.CTkFrame(frame, fg_color="#111318", corner_radius=10)
         s1.pack(fill="x", padx=16, pady=(0, 12))
-        ctk.CTkLabel(s1, text="Подключить телефон / другой ПК", font=ctk.CTkFont(size=13, weight="bold")).pack(
+        ctk.CTkLabel(s1, text=tr(self.lang, "pair_s1_title"), font=ctk.CTkFont(size=13, weight="bold")).pack(
             anchor="w", padx=12, pady=(10, 4)
         )
         self.code_label = ctk.CTkLabel(
@@ -190,26 +199,27 @@ class PairDialog(ctk.CTkToplevel):
         self.code_hint.pack(pady=(0, 4))
         self.gen_btn = ctk.CTkButton(
             s1,
-            text="Получить 6-значный код",
+            text=tr(self.lang, "btn_gen_code"),
             fg_color="#7c5cff",
             hover_color="#6a47ff",
             command=self._generate_code,
         )
         self.gen_btn.pack(fill="x", padx=12, pady=(4, 12))
 
-        # Section 2: Enter code from other device
         s2 = ctk.CTkFrame(frame, fg_color="#111318", corner_radius=10)
         s2.pack(fill="x", padx=16, pady=(0, 12))
-        ctk.CTkLabel(s2, text="Ввести код с другого устройства", font=ctk.CTkFont(size=13, weight="bold")).pack(
+        ctk.CTkLabel(s2, text=tr(self.lang, "pair_s2_title"), font=ctk.CTkFont(size=13, weight="bold")).pack(
             anchor="w", padx=12, pady=(10, 6)
         )
         row = ctk.CTkFrame(s2, fg_color="transparent")
         row.pack(fill="x", padx=12, pady=(0, 10))
-        self.code_entry = ctk.CTkEntry(row, placeholder_text="Например: 482 915", font=ctk.CTkFont(size=14))
+        self.code_entry = ctk.CTkEntry(
+            row, placeholder_text=tr(self.lang, "pair_code_placeholder"), font=ctk.CTkFont(size=14)
+        )
         self.code_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.claim_btn = ctk.CTkButton(
             row,
-            text="Связать",
+            text=tr(self.lang, "btn_link"),
             width=100,
             fg_color="#2563eb",
             hover_color="#1d4ed8",
@@ -222,10 +232,11 @@ class PairDialog(ctk.CTkToplevel):
 
     def _generate_code(self) -> None:
         self.gen_btn.configure(state="disabled")
-        self.pair_status.configure(text="Запрос кода...", text_color="#60a5fa")
+        self.pair_status.configure(text=tr(self.lang, "pair_status_requesting"), text_color="#60a5fa")
 
         def worker():
             try:
+                self.app._ensure_token()
                 client = self.app._make_client()
                 info = client.create_pair_code()
                 code = str(info.get("code") or "")
@@ -233,15 +244,15 @@ class PairDialog(ctk.CTkToplevel):
 
                 def _ok():
                     self.code_label.configure(text=formatted)
-                    self.code_hint.configure(text="Код скопирован в буфер • действует 10 минут")
+                    self.code_hint.configure(text=tr(self.lang, "pair_code_hint"))
                     self.clipboard_clear()
                     self.clipboard_append(code)
-                    self.pair_status.configure(text="Введите этот код на телефоне (кнопка «Связать»).", text_color="#22c55e")
+                    self.pair_status.configure(text=tr(self.lang, "pair_status_ready"), text_color="#22c55e")
                     self.gen_btn.configure(state="normal")
                 self.after(0, _ok)
             except Exception as e:
                 self.after(0, lambda: [
-                    self.pair_status.configure(text=f"Ошибка: {e}", text_color="#ef4444"),
+                    self.pair_status.configure(text=tr(self.lang, "status_error", err=e), text_color="#ef4444"),
                     self.gen_btn.configure(state="normal"),
                 ])
 
@@ -250,28 +261,28 @@ class PairDialog(ctk.CTkToplevel):
     def _claim_code(self) -> None:
         raw = self.code_entry.get().strip()
         if not raw:
-            self.pair_status.configure(text="Введите 6-значный код", text_color="#f59e0b")
+            self.pair_status.configure(text=tr(self.lang, "pair_status_enter"), text_color="#f59e0b")
             return
         self.claim_btn.configure(state="disabled")
-        self.pair_status.configure(text="Проверка кода...", text_color="#60a5fa")
+        self.pair_status.configure(text=tr(self.lang, "pair_status_checking"), text_color="#60a5fa")
 
         def worker():
             try:
-                server_url = self.app.config_data.get("server_url") or DEFAULT_SERVER_URL
+                server_url = resolve_server_url(self.app.config_data)
                 new_token = claim_pair_code(server_url, raw)
 
                 def _ok():
-                    self.app.config_data["token"] = new_token
+                    set_active_token(self.app.config_data, new_token)
                     save_config(self.app.config_data)
-                    save_state({"last_synced_bundle_sha256": ""})
-                    self.app._append_log("Устройство успешно связано с облачным профилем!")
+                    save_state({"last_synced_bundle_sha256": ""}, server_url=server_url)
+                    self.app._append_log(tr(self.lang, "log_paired"))
                     self.app._run_bg(self.app._check_cloud_silent)
-                    messagebox.showinfo("Готово", "Устройство связано! Ваши сохранения синхронизируются автоматически.", parent=self)
+                    messagebox.showinfo(tr(self.lang, "pair_done_title"), tr(self.lang, "pair_done_msg"), parent=self)
                     self.destroy()
                 self.after(0, _ok)
             except Exception as e:
                 self.after(0, lambda: [
-                    self.pair_status.configure(text=f"Ошибка: {e}", text_color="#ef4444"),
+                    self.pair_status.configure(text=tr(self.lang, "status_error", err=e), text_color="#ef4444"),
                     self.claim_btn.configure(state="normal"),
                 ])
 
@@ -281,26 +292,76 @@ class PairDialog(ctk.CTkToplevel):
 class SettingsDialog(ctk.CTkToplevel):
     def __init__(self, parent: ctk.CTk, config: dict[str, Any], on_save):
         super().__init__(parent)
-        self.title("Настройки Mewgenics Sync")
-        self.geometry("580x620")
+        self.lang = resolve_language(config)
+        self.title(tr(self.lang, "settings_title"))
+        self.geometry("600x680")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
         self.on_save = on_save
         self.config_copy = dict(config)
+        if isinstance(config.get("tokens"), dict):
+            self.config_copy["tokens"] = dict(config["tokens"])
 
         scroll = ctk.CTkScrollableFrame(self, corner_radius=12)
         scroll.pack(fill="both", expand=True, padx=16, pady=16)
 
-        # Launch mode preset (PC only)
-        ctk.CTkLabel(scroll, text="Способ запуска игры", font=ctk.CTkFont(size=13, weight="bold")).pack(
+        # Server & language preset
+        ctk.CTkLabel(scroll, text=tr(self.lang, "settings_server_section"), font=ctk.CTkFont(size=13, weight="bold")).pack(
             anchor="w", padx=12, pady=(8, 4)
         )
-        initial_mode = MODE_STEAM_LABEL if config.get("launch_mode", "steam") == "steam" else MODE_CUSTOM_LABEL
+        self.server_labels = {
+            tr(self.lang, "preset_ru"): PRESET_RU,
+            tr(self.lang, "preset_global"): PRESET_GLOBAL,
+            tr(self.lang, "preset_custom"): PRESET_CUSTOM,
+        }
+        cur_preset = str(config.get("server_preset") or PRESET_GLOBAL)
+        cur_preset_label = next(
+            (k for k, v in self.server_labels.items() if v == cur_preset),
+            tr(self.lang, "preset_global"),
+        )
+        self.server_preset_var = ctk.StringVar(value=cur_preset_label)
+        self.server_seg = ctk.CTkSegmentedButton(
+            scroll,
+            values=list(self.server_labels.keys()),
+            variable=self.server_preset_var,
+            command=lambda _: self._update_server_ui(),
+        )
+        self.server_seg.pack(fill="x", padx=12, pady=(0, 6))
+
+        self.server_url_label = ctk.CTkLabel(
+            scroll, text=tr(self.lang, "settings_custom_url"), font=ctk.CTkFont(size=12), text_color="#cbd5e1"
+        )
+        self.server_url_label.pack(anchor="w", padx=12, pady=(2, 2))
+        self.server_entry = ctk.CTkEntry(scroll)
+        self.server_entry.pack(fill="x", padx=12)
+
+        self.custom_lang_label = ctk.CTkLabel(
+            scroll, text=tr(self.lang, "settings_custom_lang"), font=ctk.CTkFont(size=12), text_color="#cbd5e1"
+        )
+        self.custom_lang_label.pack(anchor="w", padx=12, pady=(6, 2))
+        self.lang_choices = {tr(self.lang, "settings_lang_ru"): "ru", tr(self.lang, "settings_lang_en"): "en"}
+        cur_cl = str(config.get("custom_lang") or "ru")
+        cur_cl_label = next((k for k, v in self.lang_choices.items() if v == cur_cl), tr(self.lang, "settings_lang_ru"))
+        self.custom_lang_var = ctk.StringVar(value=cur_cl_label)
+        self.custom_lang_seg = ctk.CTkSegmentedButton(
+            scroll,
+            values=list(self.lang_choices.keys()),
+            variable=self.custom_lang_var,
+        )
+        self.custom_lang_seg.pack(fill="x", padx=12, pady=(0, 6))
+
+        # Launch mode preset (PC only)
+        ctk.CTkLabel(scroll, text=tr(self.lang, "settings_launch_section"), font=ctk.CTkFont(size=13, weight="bold")).pack(
+            anchor="w", padx=12, pady=(14, 4)
+        )
+        self.mode_steam_lbl = tr(self.lang, "mode_steam")
+        self.mode_custom_lbl = tr(self.lang, "mode_custom")
+        initial_mode = self.mode_steam_lbl if config.get("launch_mode", "steam") == "steam" else self.mode_custom_lbl
         self.mode_var = ctk.StringVar(value=initial_mode)
         self.mode_seg = ctk.CTkSegmentedButton(
             scroll,
-            values=[MODE_STEAM_LABEL, MODE_CUSTOM_LABEL],
+            values=[self.mode_steam_lbl, self.mode_custom_lbl],
             variable=self.mode_var,
             command=lambda _: self._update_mode_ui(),
         )
@@ -310,14 +371,13 @@ class SettingsDialog(ctk.CTkToplevel):
             scroll,
             text="",
             justify="left",
-            wraplength=510,
+            wraplength=520,
             font=ctk.CTkFont(size=11),
             text_color="#98a2b3",
         )
         self.mode_hint.pack(anchor="w", padx=12, pady=(0, 6))
 
-        # Custom exe path
-        ctk.CTkLabel(scroll, text="Путь к Mewgenics.exe (для режима «На свой выбор»)", font=ctk.CTkFont(size=12), text_color="#cbd5e1").pack(
+        ctk.CTkLabel(scroll, text=tr(self.lang, "settings_exe_label"), font=ctk.CTkFont(size=12), text_color="#cbd5e1").pack(
             anchor="w", padx=12, pady=(4, 2)
         )
         exe_row = ctk.CTkFrame(scroll, fg_color="transparent")
@@ -329,13 +389,13 @@ class SettingsDialog(ctk.CTkToplevel):
         self.exe_browse_btn.pack(side="left", padx=(6, 0))
 
         # Saves directory
-        ctk.CTkLabel(scroll, text="Папка сохранений (saves/)", font=ctk.CTkFont(size=13, weight="bold")).pack(
-            anchor="w", padx=12, pady=(16, 4)
+        ctk.CTkLabel(scroll, text=tr(self.lang, "settings_saves_section"), font=ctk.CTkFont(size=13, weight="bold")).pack(
+            anchor="w", padx=12, pady=(14, 4)
         )
         self.saves_auto_var = ctk.BooleanVar(value=bool(config.get("saves_auto", True)))
         ctk.CTkCheckBox(
             scroll,
-            text="Автопоиск папки сохранений (рекомендуется)",
+            text=tr(self.lang, "settings_saves_auto"),
             variable=self.saves_auto_var,
             command=self._update_saves_ui,
         ).pack(anchor="w", padx=12, pady=(0, 6))
@@ -368,9 +428,9 @@ class SettingsDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             scroll,
-            text="Файлы .sav совместимы между Steam и другими версиями.\nВ Steam рекомендуем отключить Steam Cloud для Mewgenics, чтобы избежать конфликтов.",
+            text=tr(self.lang, "settings_saves_hint"),
             justify="left",
-            wraplength=510,
+            wraplength=520,
             font=ctk.CTkFont(size=11),
             text_color="#98a2b3",
         ).pack(anchor="w", padx=12, pady=(6, 6))
@@ -378,31 +438,24 @@ class SettingsDialog(ctk.CTkToplevel):
         self.auto_var = ctk.BooleanVar(value=bool(config.get("auto_launch", False)))
         ctk.CTkCheckBox(
             scroll,
-            text="Автоматически синхронизировать и запускать игру при открытии",
+            text=tr(self.lang, "settings_auto_launch"),
             variable=self.auto_var,
         ).pack(anchor="w", padx=12, pady=(10, 8))
 
         # Advanced section
-        ctk.CTkLabel(scroll, text="Дополнительно", font=ctk.CTkFont(size=13, weight="bold")).pack(
-            anchor="w", padx=12, pady=(12, 4)
+        ctk.CTkLabel(scroll, text=tr(self.lang, "settings_advanced_section"), font=ctk.CTkFont(size=13, weight="bold")).pack(
+            anchor="w", padx=12, pady=(10, 4)
         )
-        ctk.CTkLabel(scroll, text="Имя устройства", font=ctk.CTkFont(size=12), text_color="#cbd5e1").pack(
+        ctk.CTkLabel(scroll, text=tr(self.lang, "settings_device_label"), font=ctk.CTkFont(size=12), text_color="#cbd5e1").pack(
             anchor="w", padx=12, pady=(2, 2)
         )
         self.device_entry = ctk.CTkEntry(scroll)
         self.device_entry.insert(0, config.get("device_name", "PC"))
         self.device_entry.pack(fill="x", padx=12)
 
-        ctk.CTkLabel(scroll, text="Сервер (свой Vercel URL, необязательно)", font=ctk.CTkFont(size=12), text_color="#cbd5e1").pack(
-            anchor="w", padx=12, pady=(8, 2)
-        )
-        self.server_entry = ctk.CTkEntry(scroll)
-        self.server_entry.insert(0, config.get("server_url", DEFAULT_SERVER_URL))
-        self.server_entry.pack(fill="x", padx=12)
-
         ctk.CTkButton(
             scroll,
-            text="Создать новый чистый профиль синхронизации",
+            text=tr(self.lang, "btn_reset_profile"),
             fg_color="#374151",
             hover_color="#4b5563",
             height=30,
@@ -411,30 +464,52 @@ class SettingsDialog(ctk.CTkToplevel):
 
         btn_row = ctk.CTkFrame(self, fg_color="transparent")
         btn_row.pack(fill="x", padx=16, pady=(0, 14))
-        ctk.CTkButton(btn_row, text="Сохранить", fg_color="#7c5cff", hover_color="#6a47ff", command=self._save).pack(
-            side="right", padx=(8, 0)
-        )
-        ctk.CTkButton(btn_row, text="Отмена", fg_color="#374151", hover_color="#4b5563", command=self.destroy).pack(
-            side="right"
-        )
+        ctk.CTkButton(
+            btn_row, text=tr(self.lang, "btn_save"), fg_color="#7c5cff", hover_color="#6a47ff", command=self._save
+        ).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(
+            btn_row, text=tr(self.lang, "btn_cancel"), fg_color="#374151", hover_color="#4b5563", command=self.destroy
+        ).pack(side="right")
 
+        self._update_server_ui()
         self._update_mode_ui()
         self._update_saves_ui()
 
+    def _selected_preset(self) -> str:
+        return self.server_labels.get(self.server_preset_var.get(), PRESET_GLOBAL)
+
+    def _update_server_ui(self) -> None:
+        preset = self._selected_preset()
+        self.server_entry.configure(state="normal")
+        self.server_entry.delete(0, "end")
+        if preset == PRESET_GLOBAL:
+            self.server_entry.insert(0, GLOBAL_SERVER_URL)
+            self.server_entry.configure(state="disabled")
+            self.custom_lang_seg.configure(state="disabled")
+        elif preset == PRESET_RU:
+            val = str(self.config_copy.get("yandex_server_url") or "") or YANDEX_SERVER_URL
+            self.server_entry.insert(0, val)
+            if YANDEX_SERVER_URL:
+                self.server_entry.configure(state="disabled")
+            self.custom_lang_seg.configure(state="disabled")
+        else:
+            self.server_entry.insert(0, str(self.config_copy.get("custom_server_url") or ""))
+            self.custom_lang_seg.configure(state="normal")
+
     def _update_mode_ui(self) -> None:
-        is_steam = self.mode_var.get() == MODE_STEAM_LABEL
+        is_steam = self.mode_var.get() == self.mode_steam_lbl
         if is_steam:
             self.exe_entry.configure(state="disabled")
             self.exe_browse_btn.configure(state="disabled")
-            self.mode_hint.configure(text=f"Запуск через Steam ({STEAM_RUN_URI}). Путь к .exe не требуется.")
+            self.mode_hint.configure(text=tr(self.lang, "settings_mode_steam_hint", uri=STEAM_RUN_URI))
         else:
             self.exe_entry.configure(state="normal")
             self.exe_browse_btn.configure(state="normal")
-            self.mode_hint.configure(text="Укажите любой Mewgenics.exe на диске (например, переносную версию).")
+            self.mode_hint.configure(text=tr(self.lang, "settings_mode_custom_hint"))
 
     def _update_saves_ui(self) -> None:
         if self.saves_auto_var.get():
-            mode = "steam" if self.mode_var.get() == MODE_STEAM_LABEL else "custom"
+            mode = "steam" if self.mode_var.get() == self.mode_steam_lbl else "custom"
             _, auto_saves = detect_default_paths(launch_mode=mode)
             if auto_saves:
                 self.saves_entry.configure(state="normal")
@@ -456,30 +531,34 @@ class SettingsDialog(ctk.CTkToplevel):
             self.saves_entry.insert(0, path)
 
     def _browse_exe(self) -> None:
-        path = filedialog.askopenfilename(title="Выберите Mewgenics.exe", filetypes=[("EXE", "*.exe"), ("All", "*.*")])
+        path = filedialog.askopenfilename(title=tr(self.lang, "dlg_browse_exe"), filetypes=[("EXE", "*.exe"), ("All", "*.*")])
         if path:
             self.exe_entry.delete(0, "end")
             self.exe_entry.insert(0, path)
 
     def _browse_dir(self) -> None:
-        path = filedialog.askdirectory(title="Выберите папку saves с файлами .sav")
+        path = filedialog.askdirectory(title=tr(self.lang, "dlg_browse_dir"))
         if path:
             self.saves_entry.delete(0, "end")
             self.saves_entry.insert(0, path)
 
     def _reset_profile(self) -> None:
         if not messagebox.askyesno(
-            "Новый профиль",
-            "Отвязать этот ПК от текущего облачного профиля и создать новый?\nЛокальные сейвы не удалятся.",
+            tr(self.lang, "settings_reset_title"),
+            tr(self.lang, "settings_reset_confirm"),
             parent=self,
         ):
             return
-        self.config_copy["token"] = ""
-        save_state({"last_synced_bundle_sha256": ""})
-        messagebox.showinfo("Готово", "После нажатия «Сохранить» создастся новый профиль.", parent=self)
+        preset = self._selected_preset()
+        set_active_token(self.config_copy, "", preset=preset)
+        url = resolve_server_url({**self.config_copy, "server_preset": preset})
+        if url:
+            save_state({"last_synced_bundle_sha256": ""}, server_url=url)
+        messagebox.showinfo(tr(self.lang, "pair_done_title"), tr(self.lang, "settings_reset_done"), parent=self)
 
     def _save(self) -> None:
-        mode = "steam" if self.mode_var.get() == MODE_STEAM_LABEL else "custom"
+        preset = self._selected_preset()
+        mode = "steam" if self.mode_var.get() == self.mode_steam_lbl else "custom"
         saves_auto = bool(self.saves_auto_var.get())
         saves_dir = self.saves_entry.get().strip()
         if saves_auto:
@@ -487,9 +566,20 @@ class SettingsDialog(ctk.CTkToplevel):
             if detected:
                 saves_dir = detected
 
+        entered_url = self.server_entry.get().strip().rstrip("/")
+        yandex_url = str(self.config_copy.get("yandex_server_url") or "")
+        custom_url = str(self.config_copy.get("custom_server_url") or "")
+        if preset == PRESET_RU and not YANDEX_SERVER_URL:
+            yandex_url = entered_url
+        elif preset == PRESET_CUSTOM:
+            custom_url = entered_url
+
         cfg = {
-            "server_url": (self.server_entry.get().strip() or DEFAULT_SERVER_URL).rstrip("/"),
-            "token": self.config_copy.get("token", ""),
+            **self.config_copy,
+            "server_preset": preset,
+            "yandex_server_url": yandex_url,
+            "custom_server_url": custom_url,
+            "custom_lang": self.lang_choices.get(self.custom_lang_var.get(), "ru"),
             "device_name": self.device_entry.get().strip() or "PC",
             "launch_mode": mode,
             "game_exe": self.exe_entry.get().strip(),
@@ -505,51 +595,79 @@ class SettingsDialog(ctk.CTkToplevel):
 class MewgenicsLauncherApp(ctk.CTk):
     def __init__(self, auto_flag: bool = False):
         super().__init__()
-        self.title("Mewgenics Save Sync")
-        self.geometry("560x450")
-        self.minsize(520, 420)
         self.config_data = load_config()
+        self.lang = resolve_language(self.config_data)
+        self.title(tr(self.lang, "app_title"))
+        self.geometry("580x495")
+        self.minsize(540, 460)
         self.busy = False
         self.last_cloud_meta: dict[str, Any] | None = None
         self.auto_flag = auto_flag
 
         self._build_ui()
+        self._apply_language()
         self._refresh_local_info()
 
         self._run_bg(lambda: self._bootstrap(auto_start=auto_flag or bool(self.config_data.get("auto_launch"))))
+
+    def _t(self, key: str, **kwargs) -> str:
+        return tr(self.lang, key, **kwargs)
 
     def _build_ui(self) -> None:
         root = ctk.CTkFrame(self, corner_radius=0, fg_color="#111318")
         root.pack(fill="both", expand=True)
 
         header = ctk.CTkFrame(root, fg_color="transparent")
-        header.pack(fill="x", padx=22, pady=(20, 10))
-        ctk.CTkLabel(header, text="Mewgenics Sync", font=ctk.CTkFont(size=24, weight="bold")).pack(side="left")
+        header.pack(fill="x", padx=22, pady=(18, 8))
+        self.header_title = ctk.CTkLabel(header, text="", font=ctk.CTkFont(size=24, weight="bold"))
+        self.header_title.pack(side="left")
 
-        ctk.CTkButton(
+        self.settings_btn = ctk.CTkButton(
             header,
-            text="Настройки",
-            width=100,
+            text="",
+            width=105,
             fg_color="#252936",
             hover_color="#323748",
             command=self._open_settings,
-        ).pack(side="right")
+        )
+        self.settings_btn.pack(side="right")
 
-        ctk.CTkButton(
+        self.pair_btn = ctk.CTkButton(
             header,
-            text="Связать устройство",
-            width=145,
+            text="",
+            width=155,
             fg_color="#252936",
             hover_color="#323748",
             command=self._open_pair,
-        ).pack(side="right", padx=(0, 8))
+        )
+        self.pair_btn.pack(side="right", padx=(0, 8))
+
+        # Server / language quick switcher
+        switch_row = ctk.CTkFrame(root, fg_color="transparent")
+        switch_row.pack(fill="x", padx=22, pady=(0, 10))
+        self.switch_label = ctk.CTkLabel(
+            switch_row, text="", font=ctk.CTkFont(size=12), text_color="#98a2b3"
+        )
+        self.switch_label.pack(side="left", padx=(0, 10))
+
+        self.ru_label = "RU (Yandex)"
+        self.global_label = "Global (Vercel)"
+        initial_switch = self.ru_label if self.config_data.get("server_preset") == PRESET_RU else self.global_label
+        self.server_switch_var = ctk.StringVar(value=initial_switch)
+        self.server_switch = ctk.CTkSegmentedButton(
+            switch_row,
+            values=[self.ru_label, self.global_label],
+            variable=self.server_switch_var,
+            command=self._on_server_switch,
+        )
+        self.server_switch.pack(side="left", fill="x", expand=True)
 
         card = ctk.CTkFrame(root, fg_color="#1a1d24", corner_radius=14, border_width=1, border_color="#2c313d")
-        card.pack(fill="x", padx=22, pady=(4, 14))
+        card.pack(fill="x", padx=22, pady=(2, 14))
 
         self.status_label = ctk.CTkLabel(
             card,
-            text="Подключение...",
+            text="",
             font=ctk.CTkFont(size=14, weight="bold"),
             text_color="#60a5fa",
         )
@@ -557,7 +675,7 @@ class MewgenicsLauncherApp(ctk.CTk):
 
         self.local_info_label = ctk.CTkLabel(
             card,
-            text="Локальные сейвы: ...",
+            text="",
             justify="left",
             font=ctk.CTkFont(size=12),
             text_color="#cbd5e1",
@@ -566,7 +684,7 @@ class MewgenicsLauncherApp(ctk.CTk):
 
         self.cloud_info_label = ctk.CTkLabel(
             card,
-            text="Облако: не проверено",
+            text="",
             justify="left",
             font=ctk.CTkFont(size=12),
             text_color="#98a2b3",
@@ -577,7 +695,7 @@ class MewgenicsLauncherApp(ctk.CTk):
             card,
             text="",
             justify="left",
-            wraplength=480,
+            wraplength=500,
             font=ctk.CTkFont(size=11),
             text_color="#64748b",
         )
@@ -585,7 +703,7 @@ class MewgenicsLauncherApp(ctk.CTk):
 
         self.play_btn = ctk.CTkButton(
             root,
-            text="Синхронизировать и играть",
+            text="",
             height=48,
             corner_radius=12,
             font=ctk.CTkFont(size=16, weight="bold"),
@@ -600,7 +718,7 @@ class MewgenicsLauncherApp(ctk.CTk):
 
         self.pull_btn = ctk.CTkButton(
             sub_row,
-            text="Только скачать",
+            text="",
             height=36,
             fg_color="#252936",
             hover_color="#323748",
@@ -610,7 +728,7 @@ class MewgenicsLauncherApp(ctk.CTk):
 
         self.push_btn = ctk.CTkButton(
             sub_row,
-            text="Только загрузить",
+            text="",
             height=36,
             fg_color="#252936",
             hover_color="#323748",
@@ -620,9 +738,9 @@ class MewgenicsLauncherApp(ctk.CTk):
 
         self.refresh_btn = ctk.CTkButton(
             sub_row,
-            text="Обновить",
+            text="",
             height=36,
-            width=96,
+            width=104,
             fg_color="#252936",
             hover_color="#323748",
             command=lambda: self._run_bg(self._check_cloud_silent),
@@ -631,7 +749,7 @@ class MewgenicsLauncherApp(ctk.CTk):
 
         self.log_box = ctk.CTkTextbox(
             root,
-            height=100,
+            height=104,
             fg_color="#0e1015",
             border_width=1,
             border_color="#232733",
@@ -639,6 +757,37 @@ class MewgenicsLauncherApp(ctk.CTk):
         )
         self.log_box.pack(fill="both", expand=True, padx=22, pady=(0, 18))
         self.log_box.configure(state="disabled")
+
+    def _apply_language(self) -> None:
+        self.lang = resolve_language(self.config_data)
+        self.title(self._t("app_title"))
+        self.header_title.configure(text=self._t("header_title"))
+        self.settings_btn.configure(text=self._t("btn_settings"))
+        self.pair_btn.configure(text=self._t("btn_pair"))
+        self.switch_label.configure(text=self._t("label_server_switch"))
+        self.play_btn.configure(text=self._t("btn_play"))
+        self.pull_btn.configure(text=self._t("btn_pull"))
+        self.push_btn.configure(text=self._t("btn_push"))
+        self.refresh_btn.configure(text=self._t("btn_refresh"))
+        self.status_label.configure(text=self._t("status_connecting"))
+        self.cloud_info_label.configure(text=self._t("label_cloud_unchecked"))
+
+        preset = self.config_data.get("server_preset")
+        if preset == PRESET_RU:
+            self.server_switch_var.set(self.ru_label)
+        elif preset == PRESET_GLOBAL:
+            self.server_switch_var.set(self.global_label)
+
+    def _on_server_switch(self, value: str) -> None:
+        new_preset = PRESET_RU if value == self.ru_label else PRESET_GLOBAL
+        if self.config_data.get("server_preset") == new_preset:
+            return
+        self.config_data["server_preset"] = new_preset
+        save_config(self.config_data)
+        self._apply_language()
+        self._refresh_local_info()
+        self._append_log(self._t("log_server_switched", server=value, lang=self.lang.upper()))
+        self._run_bg(self._check_cloud_silent)
 
     def _append_log(self, text: str) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -662,16 +811,21 @@ class MewgenicsLauncherApp(ctk.CTk):
             self.pull_btn.configure(state=state),
             self.push_btn.configure(state=state),
             self.refresh_btn.configure(state=state),
+            self.server_switch.configure(state=state),
         ])
 
     def _ensure_token(self) -> None:
-        if not self.config_data.get("token"):
-            self._set_status("Создание личного профиля...", "#60a5fa")
-            server_url = self.config_data.get("server_url") or DEFAULT_SERVER_URL
+        server_url = resolve_server_url(self.config_data)
+        if not server_url:
+            if self.config_data.get("server_preset") == PRESET_RU:
+                raise SyncError(self._t("status_yandex_not_set"))
+            raise SyncError(self._t("err_server_not_configured"))
+        if not get_active_token(self.config_data):
+            self._set_status(self._t("status_creating_profile"), "#60a5fa")
             reg = register_new_account(server_url)
-            self.config_data["token"] = reg["token"]
+            set_active_token(self.config_data, reg["token"])
             save_config(self.config_data)
-            self._append_log("Создан личный профиль синхронизации — можно сразу играть!")
+            self._append_log(self._t("log_profile_created"))
 
     def _bootstrap(self, auto_start: bool = False) -> None:
         self._ensure_token()
@@ -687,17 +841,28 @@ class MewgenicsLauncherApp(ctk.CTk):
         if snap and snap.files:
             names = ", ".join(sorted(snap.files.keys()))
             self.local_info_label.configure(
-                text=f"Локально: {names}  •  {format_timestamp(latest_mtime_ms(snap))}  •  {snap.bundle_sha256[:10]}…"
+                text=self._t(
+                    "label_local_fmt",
+                    names=names,
+                    ts=format_timestamp(latest_mtime_ms(snap)),
+                    sha=snap.bundle_sha256[:10],
+                )
             )
         else:
-            self.local_info_label.configure(text="Локально: файлы *.sav не найдены")
-        launch_desc = MODE_STEAM_LABEL if mode == "steam" else (game_exe or "не указан .exe")
-        self.paths_label.configure(text=f"Запуск: {launch_desc}\nSaves: {saves_dir or 'автоопределение при запуске'}")
+            self.local_info_label.configure(text=self._t("label_local_none"))
+        launch_desc = self._t("mode_steam") if mode == "steam" else (game_exe or self._t("label_exe_missing"))
+        self.paths_label.configure(
+            text=self._t(
+                "label_paths_fmt",
+                launch=launch_desc,
+                saves=saves_dir or self._t("label_saves_auto_pending"),
+            )
+        )
 
     def _make_client(self) -> SyncClient:
         return SyncClient(
-            server_url=self.config_data.get("server_url") or DEFAULT_SERVER_URL,
-            token=self.config_data.get("token", ""),
+            server_url=resolve_server_url(self.config_data),
+            token=get_active_token(self.config_data),
             device_name=self.config_data.get("device_name", "PC"),
         )
 
@@ -710,8 +875,8 @@ class MewgenicsLauncherApp(ctk.CTk):
             try:
                 fn()
             except Exception as e:
-                self._set_status(f"Ошибка: {e}", "#ef4444")
-                self._append_log(f"ОШИБКА: {e}")
+                self._set_status(self._t("status_error", err=e), "#ef4444")
+                self._append_log(self._t("log_error", err=e))
             finally:
                 self._set_busy(False)
                 self.after(0, self._refresh_local_info)
@@ -719,28 +884,36 @@ class MewgenicsLauncherApp(ctk.CTk):
         threading.Thread(target=runner, daemon=True).start()
 
     def _check_cloud_silent(self) -> None:
+        server_url = resolve_server_url(self.config_data)
+        if not server_url:
+            msg = self._t("status_yandex_not_set") if self.config_data.get("server_preset") == PRESET_RU else self._t("err_server_not_configured")
+            self._set_status(msg, "#f59e0b")
+            self.after(0, lambda: self.cloud_info_label.configure(text=self._t("label_cloud_unchecked"), text_color="#98a2b3"))
+            return
         self._ensure_token()
-        self._set_status("Проверка облака...", "#60a5fa")
+        self._set_status(self._t("status_checking_cloud"), "#60a5fa")
         client = self._make_client()
         meta = client.get_meta()
         self.last_cloud_meta = meta
         if meta.get("exists"):
-            txt = (
-                f"Облако: {meta.get('device', '?')}  •  {format_timestamp(meta)}  •  "
-                f"{str(meta.get('bundleSha256') or '')[:10]}…"
+            txt = self._t(
+                "label_cloud_fmt",
+                device=meta.get("device", "?"),
+                ts=format_timestamp(meta),
+                sha=str(meta.get("bundleSha256") or "")[:10],
             )
             self.after(0, lambda: self.cloud_info_label.configure(text=txt, text_color="#cbd5e1"))
-            self._set_status("Подключено к облаку", "#22c55e")
+            self._set_status(self._t("status_connected"), "#22c55e")
         else:
-            self.after(0, lambda: self.cloud_info_label.configure(text="Облако: пока пусто", text_color="#98a2b3"))
-            self._set_status("Готово (облако пустое)", "#22c55e")
+            self.after(0, lambda: self.cloud_info_label.configure(text=self._t("label_cloud_empty"), text_color="#98a2b3"))
+            self._set_status(self._t("status_empty_cloud"), "#22c55e")
 
     def _resolve_conflict_on_ui(self, local_snap: LocalSnapshot, cloud_meta: dict[str, Any]) -> str:
         done = threading.Event()
         holder = {"choice": "skip"}
 
         def show():
-            dlg = ConflictDialog(self, local_snap, cloud_meta)
+            dlg = ConflictDialog(self, self.lang, local_snap, cloud_meta)
             self.wait_window(dlg)
             holder["choice"] = dlg.result
             done.set()
@@ -750,16 +923,17 @@ class MewgenicsLauncherApp(ctk.CTk):
         return holder["choice"]
 
     def _open_pair(self) -> None:
-        if not self.config_data.get("token"):
-            self._run_bg(self._ensure_token)
+        if not resolve_server_url(self.config_data):
+            self._set_status(self._t("status_yandex_not_set"), "#f59e0b")
             return
         PairDialog(self)
 
     def _open_settings(self) -> None:
         def on_save(cfg: dict[str, Any]):
             self.config_data = cfg
+            self._apply_language()
             self._refresh_local_info()
-            self._append_log("Настройки сохранены")
+            self._append_log(self._t("log_settings_saved"))
             self._run_bg(self._bootstrap)
         SettingsDialog(self, self.config_data, on_save)
 
@@ -775,15 +949,15 @@ class MewgenicsLauncherApp(ctk.CTk):
         self._ensure_token()
         saves_dir = self.config_data.get("saves_dir", "")
         if not saves_dir:
-            raise SyncError("Не найдена папка сохранений. Запустите игру 1 раз или укажите путь в Настройках.")
+            raise SyncError(self._t("err_no_saves_dir"))
         if is_process_running(self._current_exe_name()):
-            raise SyncError("Сначала закройте игру Mewgenics!")
-        self._set_status("Скачивание сейва...", "#60a5fa")
-        self._append_log("Скачивание сохранения из облака...")
+            raise SyncError(self._t("err_game_running"))
+        self._set_status(self._t("status_downloading"), "#60a5fa")
+        self._append_log(self._t("log_pull_start"))
         client = self._make_client()
         snap = perform_pull(client, saves_dir)
-        self._append_log(f"Установлено: {', '.join(sorted(snap.files.keys()))} ({snap.bundle_sha256[:10]}…)")
-        self._set_status("Сохранение скачано", "#22c55e")
+        self._append_log(self._t("log_pull_done", files=", ".join(sorted(snap.files.keys())), sha=snap.bundle_sha256[:10]))
+        self._set_status(self._t("status_downloaded"), "#22c55e")
         self._check_cloud_silent()
 
     def _on_push(self) -> None:
@@ -793,15 +967,15 @@ class MewgenicsLauncherApp(ctk.CTk):
         self._ensure_token()
         saves_dir = self.config_data.get("saves_dir", "")
         if not saves_dir:
-            raise SyncError("Не найдена папка сохранений")
+            raise SyncError(self._t("err_no_saves_dir"))
         if is_process_running(self._current_exe_name()):
-            raise SyncError("Сначала закройте игру Mewgenics!")
-        self._set_status("Загрузка сейва...", "#60a5fa")
-        self._append_log("Загрузка локального сохранения в облако...")
+            raise SyncError(self._t("err_game_running"))
+        self._set_status(self._t("status_uploading"), "#60a5fa")
+        self._append_log(self._t("log_push_start"))
         client = self._make_client()
         snap, _ = perform_push(client, saves_dir, force=True)
-        self._append_log(f"Загружено: {', '.join(sorted(snap.files.keys()))} ({snap.bundle_sha256[:10]}…)")
-        self._set_status("Сохранение загружено в облако", "#22c55e")
+        self._append_log(self._t("log_push_done", files=", ".join(sorted(snap.files.keys())), sha=snap.bundle_sha256[:10]))
+        self._set_status(self._t("status_uploaded"), "#22c55e")
         self._check_cloud_silent()
 
     def _on_play(self) -> None:
@@ -815,16 +989,16 @@ class MewgenicsLauncherApp(ctk.CTk):
         exe_name = self._current_exe_name()
 
         if mode == "custom" and (not game_exe or not Path(game_exe).is_file()):
-            raise SyncError(f"Не найден исполняемый файл игры: {game_exe}")
+            raise SyncError(self._t("err_exe_not_found", exe=game_exe))
         if is_process_running(exe_name):
-            raise SyncError(f"{exe_name} уже запущен!")
+            raise SyncError(self._t("err_already_running", exe=exe_name))
 
         client = self._make_client()
         action = "skip"
         pre_sha = ""
 
         if saves_dir:
-            self._set_status("Синхронизация перед запуском...", "#60a5fa")
+            self._set_status(self._t("status_sync_before_play"), "#60a5fa")
             action, pre_snap = pre_launch_sync(
                 client,
                 saves_dir,
@@ -834,15 +1008,13 @@ class MewgenicsLauncherApp(ctk.CTk):
             pre_sha = pre_snap.bundle_sha256
             self.after(0, self._refresh_local_info)
         else:
-            self._append_log("Папка сохранений пока не создана — запускаем игру, затем подтянем сейвы")
+            self._append_log(self._t("log_no_saves_pre"))
 
-        # Launch game
-        self._set_status("Запуск Mewgenics...", "#a78bfa")
+        self._set_status(self._t("status_launching"), "#a78bfa")
         if mode == "steam":
-            self._append_log(f"Запуск через Steam: {STEAM_RUN_URI}")
+            self._append_log(self._t("log_launch_steam", uri=STEAM_RUN_URI))
             os.startfile(STEAM_RUN_URI)  # type: ignore[attr-defined]
             self.after(0, self.iconify)
-            # Wait up to 60s for Mewgenics.exe to appear
             started = False
             for _ in range(60):
                 if is_process_running(exe_name):
@@ -851,11 +1023,11 @@ class MewgenicsLauncherApp(ctk.CTk):
                 time.sleep(1.0)
             if not started:
                 self.after(0, self.deiconify)
-                raise SyncError("Игра Mewgenics не запустилась за 60 секунд (проверьте Steam).")
+                raise SyncError(self._t("err_steam_timeout"))
             while is_process_running(exe_name):
                 time.sleep(1.5)
         else:
-            self._append_log(f"Запуск {game_exe} (действие синка: {action})")
+            self._append_log(self._t("log_launch_custom", exe=game_exe, action=action))
             proc = subprocess.Popen([game_exe], cwd=str(Path(game_exe).parent))
             self.after(0, self.iconify)
             proc.wait()
@@ -863,75 +1035,74 @@ class MewgenicsLauncherApp(ctk.CTk):
                 time.sleep(1.5)
 
         self.after(0, self.deiconify)
-        self._append_log("Игра закрыта. Ожидание записи SQLite (1.5 сек)...")
-        self._set_status("Проверка изменений после игры...", "#60a5fa")
+        self._append_log(self._t("log_game_closed"))
+        self._set_status(self._t("status_checking_after"), "#60a5fa")
         time.sleep(1.5)
 
-        # Re-detect saves dir if auto is enabled (handles first Steam run creating real SteamID folder)
         if self.config_data.get("saves_auto", True):
             _, detected = detect_default_paths(launch_mode=mode)
             if detected and detected != saves_dir:
                 saves_dir = detected
                 self.config_data["saves_dir"] = detected
                 save_config(self.config_data)
-                self._append_log(f"Обнаружена папка сохранений: {detected}")
+                self._append_log(self._t("log_saves_detected", path=detected))
 
         if not saves_dir:
-            self._set_status("Игра закрыта (папка saves не найдена)", "#f59e0b")
+            self._set_status(self._t("status_no_saves_dir_after"), "#f59e0b")
             return
 
         post_snap = scan_saves(saves_dir)
-        state = load_state()
+        state = load_state(server_url=client.server_url)
         last_sha = str(state.get("last_synced_bundle_sha256") or "")
 
         if not post_snap.files:
-            self._append_log("После выхода нет файлов *.sav")
-            self._set_status("Игра закрыта (нет сейвов)", "#98a2b3")
+            self._append_log(self._t("log_no_saves_post"))
+            self._set_status(self._t("status_no_saves_after"), "#98a2b3")
             return
 
         if post_snap.bundle_sha256 == pre_sha and post_snap.bundle_sha256 == last_sha:
-            self._append_log("Сохранения не изменились — загрузка не требуется")
-            self._set_status("Готово (сейв без изменений)", "#22c55e")
+            self._append_log(self._t("log_unchanged"))
+            self._set_status(self._t("status_unchanged"), "#22c55e")
             return
 
         if action == "skip":
-            self._append_log("Перед запуском синк был пропущен — запрашиваю подтверждение")
-            ans = self._ask_yes_no_ui("Синхронизация пропущена до запуска.\nЗагрузить текущий сейв в облако (перезаписать)?")
+            self._append_log(self._t("log_skip_confirm"))
+            ans = self._ask_yes_no_ui(self._t("dlg_skip_push_confirm"))
             if not ans:
-                self._set_status("Загрузка отменена", "#98a2b3")
+                self._set_status(self._t("status_upload_canceled"), "#98a2b3")
                 return
             snap, _ = perform_push(client, saves_dir, force=True)
-            self._append_log(f"Загружено: {snap.bundle_sha256[:10]}…")
-            self._set_status("Сохранение загружено в облако", "#22c55e")
+            self._append_log(self._t("log_push_post_done", sha=snap.bundle_sha256[:10]))
+            self._set_status(self._t("status_uploaded"), "#22c55e")
             self._check_cloud_silent()
             return
 
-        self._append_log("Обнаружены изменения — проверка SQLite и загрузка в облако...")
-        self._set_status("Загрузка нового сейва...", "#60a5fa")
+        self._append_log(self._t("log_changes_detected"))
+        self._set_status(self._t("status_uploading_new"), "#60a5fa")
         try:
             snap, _ = perform_push(client, saves_dir, expected_sha256=last_sha or None, force=False)
-            self._append_log(f"Успешно загружено в облако ({snap.bundle_sha256[:10]}…)")
-            self._set_status("Сейв синхронизирован!", "#22c55e")
+            self._append_log(self._t("log_sync_done", sha=snap.bundle_sha256[:10]))
+            self._set_status(self._t("status_synced"), "#22c55e")
             self._check_cloud_silent()
         except ConflictError as ce:
             choice = self._resolve_conflict_on_ui(post_snap, ce.server_meta)
             if choice == "upload":
                 snap, _ = perform_push(client, saves_dir, force=True)
-                self._append_log(f"Локальный сейв перезаписал облако ({snap.bundle_sha256[:10]}…)")
-                self._set_status("Локальный сейв загружен", "#22c55e")
+                self._append_log(self._t("log_conflict_upload", sha=snap.bundle_sha256[:10]))
+                self._set_status(self._t("status_local_uploaded"), "#22c55e")
             elif choice == "download":
                 snap = perform_pull(client, saves_dir, ce.server_meta)
-                self._append_log(f"Скачана облачная версия ({snap.bundle_sha256[:10]}…)")
-                self._set_status("Облачный сейв установлен", "#22c55e")
+                self._append_log(self._t("log_conflict_download", sha=snap.bundle_sha256[:10]))
+                self._set_status(self._t("status_cloud_installed"), "#22c55e")
             else:
-                self._set_status("Конфликт оставлен без изменений", "#f59e0b")
+                self._set_status(self._t("status_conflict_skipped"), "#f59e0b")
 
     def _ask_yes_no_ui(self, prompt: str) -> bool:
         done = threading.Event()
         holder = {"ans": False}
 
         def show():
-            holder["ans"] = messagebox.askyesno("Mewgenics Sync", prompt, parent=self)
+            holder["ans"] = messagebox.askyesno(self._t("dlg_app_title"), prompt, parent=self)
             done.set()
 
         self.after(0, show)
@@ -943,8 +1114,9 @@ def main() -> int:
     if "--check" in sys.argv:
         cfg = load_config()
         print(
-            f"OK mode={cfg.get('launch_mode')} game_exe={cfg.get('game_exe')} "
-            f"saves_dir={cfg.get('saves_dir')} server={cfg.get('server_url')}"
+            f"OK preset={cfg.get('server_preset')} lang={resolve_language(cfg)} "
+            f"mode={cfg.get('launch_mode')} game_exe={cfg.get('game_exe')} "
+            f"saves_dir={cfg.get('saves_dir')} server={resolve_server_url(cfg)}"
         )
         return 0
     auto_flag = "--auto" in sys.argv

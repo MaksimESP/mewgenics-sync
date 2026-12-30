@@ -10,6 +10,8 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -61,7 +63,12 @@ class SyncEngine(
         return SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date(ms))
     }
 
+    private fun msg(ru: String, en: String): String = if (prefs.languageCode == "ru") ru else en
+
     suspend fun registerAccount(): String = withContext(Dispatchers.IO) {
+        if (!prefs.isServerConfigured()) {
+            throw SyncException(msg("URL сервера не задан", "Server URL is not configured"))
+        }
         val req = Request.Builder()
             .url("${prefs.serverUrl}/api/auth/register")
             .post(ByteArray(0).toRequestBody(null))
@@ -69,10 +76,14 @@ class SyncEngine(
 
         executeWithRetry(req) { body, code ->
             val text = body.string()
-            if (code !in 200..299) throw SyncException("Не удалось создать профиль: HTTP $code")
+            if (code !in 200..299) {
+                throw SyncException(msg("Не удалось создать профиль: HTTP $code", "Registration failed: HTTP $code"))
+            }
             val obj = JSONObject(text)
             val token = obj.optString("token", "").trim()
-            if (token.isEmpty()) throw SyncException("Сервер не вернул токен")
+            if (token.isEmpty()) {
+                throw SyncException(msg("Сервер не вернул токен", "Server did not return a token"))
+            }
             prefs.token = token
             token
         }
@@ -88,8 +99,8 @@ class SyncEngine(
 
         executeWithRetry(req) { body, code ->
             val text = body.string()
-            if (code == 401) throw SyncException("Неверный токен доступа (401)")
-            if (code !in 200..299) throw SyncException("Ошибка создания кода: HTTP $code")
+            if (code == 401) throw SyncException(msg("Неверный токен доступа (401)", "Invalid access token (401)"))
+            if (code !in 200..299) throw SyncException(msg("Ошибка создания кода: HTTP $code", "Pair code error: HTTP $code"))
             val obj = JSONObject(text)
             val pairCode = obj.optString("code", "").trim()
             val ttl = obj.optInt("expiresInSec", 600)
@@ -98,9 +109,12 @@ class SyncEngine(
     }
 
     suspend fun claimPairCode(rawCode: String): String = withContext(Dispatchers.IO) {
+        if (!prefs.isServerConfigured()) {
+            throw SyncException(msg("URL сервера не задан", "Server URL is not configured"))
+        }
         val cleaned = rawCode.replace(Regex("[\\s-]+"), "").trim()
         if (!cleaned.matches(Regex("^\\d{6}$"))) {
-            throw SyncException("Введите 6-значный код")
+            throw SyncException(msg("Введите 6-значный код", "Enter a 6-digit code"))
         }
         val payload = JSONObject().put("code", cleaned).toString()
         val req = Request.Builder()
@@ -110,10 +124,10 @@ class SyncEngine(
 
         executeWithRetry(req) { body, code ->
             val text = body.string()
-            if (code == 404) throw SyncException("Код не найден или уже истёк")
-            if (code !in 200..299) throw SyncException("Ошибка привязки: HTTP $code")
+            if (code == 404) throw SyncException(msg("Код не найден или уже истёк", "Code not found or expired"))
+            if (code !in 200..299) throw SyncException(msg("Ошибка привязки: HTTP $code", "Pairing failed: HTTP $code"))
             val token = JSONObject(text).optString("token", "").trim()
-            if (token.isEmpty()) throw SyncException("Сервер не вернул токен")
+            if (token.isEmpty()) throw SyncException(msg("Сервер не вернул токен", "Server did not return a token"))
             prefs.token = token
             prefs.lastSyncedBundleSha256 = ""
             token
@@ -130,8 +144,8 @@ class SyncEngine(
             .build()
 
         executeWithRetry(req) { body, code ->
-            if (code == 401) throw SyncException("Неверный токен доступа (401)")
-            if (code !in 200..299) throw SyncException("Ошибка сервера: HTTP $code")
+            if (code == 401) throw SyncException(msg("Неверный токен доступа (401)", "Invalid access token (401)"))
+            if (code !in 200..299) throw SyncException(msg("Ошибка сервера: HTTP $code", "Server error: HTTP $code"))
             parseMetaJson(body.string())
         }
     }
@@ -146,9 +160,9 @@ class SyncEngine(
             .build()
 
         executeWithRetry(req) { body, code ->
-            if (code == 401) throw SyncException("Неверный токен доступа (401)")
-            if (code == 404) throw SyncException("В облаке нет сохранений (404)")
-            if (code !in 200..299) throw SyncException("Ошибка скачивания: HTTP $code")
+            if (code == 401) throw SyncException(msg("Неверный токен доступа (401)", "Invalid access token (401)"))
+            if (code == 404) throw SyncException(msg("В облаке нет сохранений (404)", "No saves in cloud (404)"))
+            if (code !in 200..299) throw SyncException(msg("Ошибка скачивания: HTTP $code", "Download error: HTTP $code"))
             body.bytes()
         }
     }
@@ -174,18 +188,20 @@ class SyncEngine(
         val uploadUrl = executeWithRetry(urlReq) { body, code ->
             val text = body.string()
             if (code == 404) return@executeWithRetry null
-            if (code == 401) throw SyncException("Неверный токен доступа (401)")
+            if (code == 401) throw SyncException(msg("Неверный токен доступа (401)", "Invalid access token (401)"))
             if (code == 409) {
                 val serverMeta = try {
                     parseMetaJson(JSONObject(text).getJSONObject("serverMeta").toString())
                 } catch (_: Throwable) {
                     CloudMeta(exists = false)
                 }
-                throw ConflictException("Конфликт версий в облаке", serverMeta)
+                throw ConflictException(msg("Конфликт версий в облаке", "Cloud version conflict"), serverMeta)
             }
-            if (code !in 200..299) throw SyncException("Ошибка получения uploadUrl: HTTP $code $text")
+            if (code !in 200..299) {
+                throw SyncException(msg("Ошибка получения uploadUrl: HTTP $code $text", "Upload URL error: HTTP $code $text"))
+            }
             JSONObject(text).optString("uploadUrl", "").trim().ifEmpty {
-                throw SyncException("Сервер не вернул uploadUrl")
+                throw SyncException(msg("Сервер не вернул uploadUrl", "Server did not return uploadUrl"))
             }
         } ?: return null
 
@@ -197,7 +213,7 @@ class SyncEngine(
             .build()
         client.newCall(s3PutReq).execute().use { resp ->
             if (!resp.isSuccessful) {
-                throw SyncException("Ошибка прямой загрузки в хранилище: HTTP ${resp.code}")
+                throw SyncException(msg("Ошибка прямой загрузки в хранилище: HTTP ${resp.code}", "Direct storage upload failed: HTTP ${resp.code}"))
             }
         }
 
@@ -227,16 +243,18 @@ class SyncEngine(
 
         return executeWithRetry(commitReq) { body, code ->
             val text = body.string()
-            if (code == 401) throw SyncException("Неверный токен доступа (401)")
+            if (code == 401) throw SyncException(msg("Неверный токен доступа (401)", "Invalid access token (401)"))
             if (code == 409) {
                 val serverMeta = try {
                     parseMetaJson(JSONObject(text).getJSONObject("serverMeta").toString())
                 } catch (_: Throwable) {
                     CloudMeta(exists = false)
                 }
-                throw ConflictException("Конфликт версий в облаке", serverMeta)
+                throw ConflictException(msg("Конфликт версий в облаке", "Cloud version conflict"), serverMeta)
             }
-            if (code !in 200..299) throw SyncException("Ошибка фиксации загрузки: HTTP $code $text")
+            if (code !in 200..299) {
+                throw SyncException(msg("Ошибка фиксации загрузки: HTTP $code $text", "Commit error: HTTP $code $text"))
+            }
             parseMetaJson(text)
         }
     }
@@ -249,7 +267,12 @@ class SyncEngine(
     ): CloudMeta = withContext(Dispatchers.IO) {
         ensureConfigured()
         if (zipBytes.size > maxZipBytes) {
-            throw SyncException("Архив сейвов превышает лимит 25 МБ (${zipBytes.size} байт)")
+            throw SyncException(
+                msg(
+                    "Архив сейвов превышает лимит 25 МБ (${zipBytes.size} байт)",
+                    "Save archive exceeds the 25 MB limit (${zipBytes.size} bytes)"
+                )
+            )
         }
 
         if (zipBytes.size > directUploadLimitBytes) {
@@ -290,7 +313,7 @@ class SyncEngine(
         val directRes = executeWithRetry(builder.build()) { body, code ->
             val text = body.string()
             if (code == 413) return@executeWithRetry null
-            if (code == 401) throw SyncException("Неверный токен доступа (401)")
+            if (code == 401) throw SyncException(msg("Неверный токен доступа (401)", "Invalid access token (401)"))
             if (code == 409) {
                 val serverMeta = try {
                     val obj = JSONObject(text)
@@ -298,15 +321,20 @@ class SyncEngine(
                 } catch (_: Throwable) {
                     CloudMeta(exists = false)
                 }
-                throw ConflictException("Конфликт версий в облаке", serverMeta)
+                throw ConflictException(msg("Конфликт версий в облаке", "Cloud version conflict"), serverMeta)
             }
-            if (code !in 200..299) throw SyncException("Ошибка загрузки: HTTP $code $text")
+            if (code !in 200..299) throw SyncException(msg("Ошибка загрузки: HTTP $code $text", "Upload error: HTTP $code $text"))
             parseMetaJson(text)
         }
 
         if (directRes != null) return@withContext directRes
         tryUploadPresigned(zipBytes, snapshot, expectedSha256, force)
-            ?: throw SyncException("Сервер отклонил большой файл (413) и не поддерживает presigned upload")
+            ?: throw SyncException(
+                msg(
+                    "Сервер отклонил большой файл (413) и не поддерживает presigned upload",
+                    "Server rejected large archive (413) and does not support presigned upload"
+                )
+            )
     }
 
     fun scanLocalViaShizuku(service: ISaveFileService): LocalSnapshot {
@@ -338,7 +366,7 @@ class SyncEngine(
         cloudMeta: CloudMeta? = null,
     ): LocalSnapshot = withContext(Dispatchers.IO) {
         val meta = cloudMeta ?: getMeta()
-        if (!meta.exists) throw SyncException("В облаке пока нет сохранений")
+        if (!meta.exists) throw SyncException(msg("В облаке пока нет сохранений", "No saves in cloud yet"))
 
         val zipBytes = downloadZip()
         val staging = getStagingDir("pull")
@@ -351,7 +379,7 @@ class SyncEngine(
                 if (entry.isDirectory) continue
                 val cleanName = entry.name.replace("\\", "/")
                 if (cleanName.contains("/") || cleanName.contains("..")) {
-                    throw SyncException("Недопустимый путь в архиве: ${entry.name}")
+                    throw SyncException(msg("Недопустимый путь в архиве: ${entry.name}", "Invalid archive path: ${entry.name}"))
                 }
                 if (!cleanName.lowercase().endsWith(".sav")) continue
 
@@ -365,22 +393,26 @@ class SyncEngine(
         }
 
         if (extracted.isEmpty()) {
-            throw SyncException("В скачанном архиве нет файлов *.sav")
+            throw SyncException(msg("В скачанном архиве нет файлов *.sav", "Archive contains no *.sav files"))
         }
 
-        // Validate every downloaded file as SQLite 3 before touching game folder
         for (f in extracted) {
             val (ok, reason) = validateSqliteFile(f)
             if (!ok) {
                 clearDir(staging)
-                throw SyncException("Скачанный сейв повреждён: $reason")
+                throw SyncException(msg("Скачанный сейв повреждён: $reason", "Downloaded save is corrupted: $reason"))
             }
         }
 
         val copied = service.copyStagingToSaves(staging.absolutePath, savesDir)
         clearDir(staging)
         if (!copied) {
-            throw SyncException("Не удалось записать сохранения в $savesDir через Shizuku")
+            throw SyncException(
+                msg(
+                    "Не удалось записать сохранения в $savesDir через Shizuku",
+                    "Failed to write saves to $savesDir via Shizuku"
+                )
+            )
         }
 
         val updated = scanLocalViaShizuku(service)
@@ -401,7 +433,12 @@ class SyncEngine(
         val copied = service.copySavesToStaging(savesDir, staging.absolutePath)
         if (!copied) {
             clearDir(staging)
-            throw SyncException("Не удалось скопировать сохранения из $savesDir через Shizuku")
+            throw SyncException(
+                msg(
+                    "Не удалось скопировать сохранения из $savesDir через Shizuku",
+                    "Failed to copy saves from $savesDir via Shizuku"
+                )
+            )
         }
 
         val savFiles = staging.listFiles()
@@ -411,7 +448,7 @@ class SyncEngine(
 
         if (savFiles.isEmpty()) {
             clearDir(staging)
-            throw SyncException("В папке сохранений нет файлов *.sav")
+            throw SyncException(msg("В папке сохранений нет файлов *.sav", "No *.sav files in saves folder"))
         }
 
         val filesMap = linkedMapOf<String, SaveFileInfo>()
@@ -419,7 +456,7 @@ class SyncEngine(
             val (ok, reason) = validateSqliteFile(f)
             if (!ok) {
                 clearDir(staging)
-                throw SyncException("Проверка целостности не пройдена: $reason")
+                throw SyncException(msg("Проверка целостности не пройдена: $reason", "Integrity check failed: $reason"))
             }
             filesMap[f.name] = SaveFileInfo(
                 name = f.name,
@@ -455,14 +492,14 @@ class SyncEngine(
     }
 
     fun validateSqliteFile(file: File): Pair<Boolean, String> {
-        if (!file.exists() || !file.isFile) return false to "Файл не найден: ${file.name}"
-        if (file.length() < 100L) return false to "Файл слишком мал: ${file.name}"
+        if (!file.exists() || !file.isFile) return false to msg("Файл не найден: ${file.name}", "File not found: ${file.name}")
+        if (file.length() < 100L) return false to msg("Файл слишком мал: ${file.name}", "File is too small: ${file.name}")
 
         val header = ByteArray(16)
         FileInputStream(file).use { fis ->
             val read = fis.read(header)
             if (read != 16 || !header.contentEquals(sqliteHeader)) {
-                return false to "Неверный заголовок SQLite 3: ${file.name}"
+                return false to msg("Неверный заголовок SQLite 3: ${file.name}", "Invalid SQLite 3 header: ${file.name}")
             }
         }
 
@@ -482,14 +519,14 @@ class SyncEngine(
                             false to "PRAGMA quick_check=$res (${file.name})"
                         }
                     } else {
-                        false to "Пустой ответ quick_check (${file.name})"
+                        false to msg("Пустой ответ quick_check (${file.name})", "Empty quick_check response (${file.name})")
                     }
                 }
             } finally {
                 db.close()
             }
         } catch (t: Throwable) {
-            false to "Ошибка SQLite ${file.name}: ${t.message}"
+            false to msg("Ошибка SQLite ${file.name}: ${t.message}", "SQLite error ${file.name}: ${t.message}")
         }
     }
 
@@ -522,13 +559,13 @@ class SyncEngine(
 
     private fun ensureConfigured() {
         if (!prefs.isConfigured()) {
-            throw SyncException("Не указан URL сервера или SYNC_TOKEN в настройках")
+            throw SyncException(msg("Не указан URL сервера или токен профиля", "Server URL or profile token is missing"))
         }
     }
 
     private fun <T> executeWithRetry(
         request: Request,
-        handler: (okhttp3.ResponseBody, Int) -> T,
+        handler: (ResponseBody, Int) -> T,
     ): T {
         var lastErr: Throwable? = null
         for (attempt in 0..2) {
@@ -538,9 +575,7 @@ class SyncEngine(
                         Thread.sleep(700L * (attempt + 1))
                         return@use
                     }
-                    return handler(resp.body ?: "".toByteArray().let {
-                        okhttp3.ResponseBody.create(null, it)
-                    }, resp.code)
+                    return handler(resp.body ?: "".toResponseBody(null), resp.code)
                 }
             } catch (e: SyncException) {
                 throw e
@@ -551,10 +586,10 @@ class SyncEngine(
                 if (attempt < 2) {
                     Thread.sleep(700L * (attempt + 1))
                 } else {
-                    throw SyncException("Ошибка сети: ${t.message}", t)
+                    throw SyncException(msg("Ошибка сети: ${t.message}", "Network error: ${t.message}"), t)
                 }
             }
         }
-        throw SyncException("Ошибка сети: ${lastErr?.message}", lastErr)
+        throw SyncException(msg("Ошибка сети: ${lastErr?.message}", "Network error: ${lastErr?.message}"), lastErr)
     }
 }

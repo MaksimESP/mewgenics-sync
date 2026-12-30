@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+import i18n
 import sync_core
 
 
@@ -271,6 +272,38 @@ def run_tests():
                 state["users"][tok]["use_redirect"] = True
                 downloaded_p = client.download_saves()
                 assert downloaded_p == big_zip, "302 redirect download must return exact ZIP bytes"
+
+                # 7. i18n key parity (RU and EN must have identical key sets)
+                ru_keys = set(i18n.STRINGS["ru"].keys())
+                en_keys = set(i18n.STRINGS["en"].keys())
+                assert ru_keys == en_keys, f"i18n key mismatch: ru-en={ru_keys - en_keys}, en-ru={en_keys - ru_keys}"
+
+                # 8. Server preset language mapping & legacy token migration
+                assert sync_core.resolve_language({"server_preset": "ru"}) == "ru"
+                assert sync_core.resolve_language({"server_preset": "global"}) == "en"
+                assert sync_core.resolve_language({"server_preset": "custom", "custom_lang": "en"}) == "en"
+                assert sync_core.resolve_language({"server_preset": "custom", "custom_lang": "ru"}) == "ru"
+
+                cfg_path = state_dir / "config.json"
+                cfg_path.write_text(
+                    json.dumps({"server_url": sync_core.GLOBAL_SERVER_URL, "token": "legacy-tok"}),
+                    encoding="utf-8",
+                )
+                migrated = sync_core.load_config()
+                assert migrated["server_preset"] == "global"
+                assert migrated["tokens"]["global"] == "legacy-tok"
+                assert migrated["tokens"]["ru"] == ""
+                sync_core.set_active_token(migrated, "ru-tok", preset="ru")
+                migrated["server_preset"] = "ru"
+                assert sync_core.get_active_token(migrated) == "ru-tok"
+                migrated["server_preset"] = "global"
+                assert sync_core.get_active_token(migrated) == "legacy-tok"
+
+                # 9. Per-server sync state isolation
+                sync_core.save_state({"last_synced_bundle_sha256": "aaa"}, server_url="https://ru.example")
+                sync_core.save_state({"last_synced_bundle_sha256": "bbb"}, server_url="https://global.example")
+                assert sync_core.load_state("https://ru.example")["last_synced_bundle_sha256"] == "aaa"
+                assert sync_core.load_state("https://global.example")["last_synced_bundle_sha256"] == "bbb"
 
         print("ALL PC SYNC TESTS PASSED!")
     finally:

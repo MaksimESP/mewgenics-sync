@@ -1,138 +1,132 @@
-# Mewgenics Save Sync (ПК + Android)
+# Mewgenics Save Sync (PC + Android)
 
-Утилита и лаунчер для автоматической синхронизации сохранений **Mewgenics** между ПК (Steam или любая отдельная `.exe`-сборка) и Android-портом (`ch.plum.mewgenics`).
+[Русский](#русский) | [English](#english)
 
-## Возможности
-
-- **Работает «из коробки» — без ключей и настройки сервера.** При первом запуске программа автоматически создаёт изолированный личный профиль в облаке (`users/u_<id>/`), защищённый HMAC-подписью.
-- **Связка устройств по 6-значному одноразовому коду.** Код действует 10 минут и удаляется сразу после использования.
-- **Только актуальные сохранения (`*.sav`).** Папка `backups/` и история бэкапов не засоряют облако.
-- **Защита от поломки сейвов.** Mewgenics хранит сохранения в формате **SQLite 3** — перед отправкой и перед заменой файла выполняется проверка `PRAGMA quick_check` и атомарная замена.
-- **Умное разрешение конфликтов.** Если вы играли офлайн на обоих устройствах, лаунчер не перезапишет прогресс молча, а предложит выбрать нужную версию.
-- **Выбор способа запуска на ПК.** Пресет **«По умолчанию (Steam)»** (`steam://rungameid/686060`) или **«На свой выбор»** (любой `Mewgenics.exe`).
+Cross-device save sync launcher for **Mewgenics** (PC Steam / custom `.exe` ↔ Android port `ch.plum.mewgenics`).
 
 ---
 
-## Быстрая установка и запуск
+## Русский
 
-Готовые сборки находятся на странице [GitHub Releases](https://github.com/MaksimESP/mewgenics-sync/releases):
-- **ПК (Windows):** `MewgenicsSyncLauncher.exe`
+Бесплатная open-source утилита для автоматической синхронизации сохранений **Mewgenics** между ПК (Steam или любой `.exe`) и Android-портом (`ch.plum.mewgenics`) без root-прав.
+
+### Возможности (v1.2.0)
+
+- **Два сервера и языка в одном приложении:**
+  - **`RU (Yandex)`** — сервер в Yandex Cloud (работает в РФ без VPN, русский интерфейс, загрузка сейвов до **25 МБ** через presigned S3 URL).
+  - **`Global (Vercel)`** — глобальный сервер на Vercel (английский интерфейс).
+  - **`Свой сервер`** — в настройках можно указать собственный URL и выбрать язык (`RU` / `EN`).
+  - *При первом запуске сервер выбирается автоматически по языку системы.*
+- **Работает «из коробки» — без ключей и настройки.** При первом запуске программа сама создаёт изолированный личный профиль в облаке (`users/u_<id>/`), защищённый HMAC-подписью.
+- **Связка ПК и телефона по 6-значному одноразовому коду.** Код действует 10 минут и удаляется сразу после использования.
+- **Только актуальные `*.sav`** (без захламления папкой `backups/`).
+- **Защита SQLite 3.** Перед отправкой и заменой каждый файл проверяется через `PRAGMA quick_check` с атомарной заменой. При конфликте версий лаунчер спрашивает, какую версию оставить.
+- **Выбор способа запуска на ПК:** **«По умолчанию (Steam)»** (`steam://rungameid/686060`) или **«На свой выбор»** (любой `Mewgenics.exe`).
+
+### Быстрая установка и запуск
+
+Скачайте готовые сборки на странице [GitHub Releases](https://github.com/MaksimESP/mewgenics-sync/releases):
+- **Windows:** `MewgenicsSyncLauncher.exe`
 - **Android:** `MewgenicsSyncLauncher.apk`
 
-### 1. ПК (Windows)
+#### 1. ПК (Windows)
+1. Запустите `MewgenicsSyncLauncher.exe` — профиль создастся автоматически.
+2. Выберите сервер сверху: **`RU (Yandex)`** (для РФ без VPN) или **`Global (Vercel)`**.
+3. В **Настройках** выберите способ запуска:
+   - **По умолчанию (Steam)** — запуск через `steam://rungameid/686060`, путь к `.exe` не нужен.
+   - **На свой выбор** — выберите любой `Mewgenics.exe` кнопкой `...`.
+4. Папка сохранений (`%APPDATA%\Glaiel Games\Mewgenics\<SteamID>\saves`) определяется автоматически; в режиме Steam реальный SteamID имеет приоритет. Файлы `.sav` совместимы между версиями.
+5. *(Рекомендуется)* Отключите **Steam Cloud** для Mewgenics (*ПКМ → Свойства → Общие → Steam Cloud*), чтобы Steam не конфликтовал с лаунчером.
+6. Нажимайте **«Синхронизировать и играть»** (при желании включите автозапуск в настройках или используйте флаг `--auto`).
 
-1. Скачайте `MewgenicsSyncLauncher.exe` со страницы релизов и поместите в удобную папку (по желанию создайте ярлык на рабочем столе).
-2. Запустите `MewgenicsSyncLauncher.exe` — при первом запуске личный облачный профиль создастся автоматически.
-3. Откройте **Настройки** и выберите способ запуска:
-   - **По умолчанию (Steam)** — запускает лицензию через `steam://rungameid/686060`. Путь к `.exe` указывать не нужно.
-   - **На свой выбор** — выберите путь к вашему `Mewgenics.exe` кнопкой `...`.
-4. **Папка сохранений (`saves/`):** определяется автоматически в `%APPDATA%\Glaiel Games\Mewgenics\<SteamID>\saves`. В режиме Steam настоящий SteamID имеет приоритет. Файлы `.sav` полностью совместимы между Steam и другими версиями игры.
-5. *(Рекомендуется)* Отключите **Steam Cloud** для Mewgenics (*ПКМ по игре в Steam → Свойства → Общие → Steam Cloud*), чтобы Steam не конфликтовал с синхронизацией.
-6. Нажимайте **«Синхронизировать и играть»** — лаунчер сам:
-   - проверит облако и скачает свежий сейв (если нужно),
-   - запустит игру и свернётся,
-   - после закрытия игры подождёт 1.5 сек (пока SQLite сбросит файл), проверит целостность и загрузит обновлённый сейв в облако.
+#### 2. Android (без root, через Shizuku / Shizuku-Next)
+1. Установите **Shizuku** или **Shizuku-Next**, включите «Отладку по Wi-Fi» в меню «Для разработчиков», выполните сопряжение и нажмите **Start / Запустить**.
+2. Установите `MewgenicsSyncLauncher.apk`. Если игра только что установлена — сначала один раз запустите её, чтобы создалась папка сохранений.
+3. Откройте **Mewgenics Sync**, выберите тот же сервер (**`RU (Yandex)`** или **`Global (Vercel)`**) и нажмите **«Выдать доступ»** в карточке Shizuku.
+4. Нажмите **«Синхронизировать и играть»** — фоновое уведомление автоматически выгрузит сейв при закрытии или сворачивании игры (плюс кнопки **«Загрузить сейчас»** и **«Остановить»**).
 
-> **Совет:** включите в настройках галочку **«Автоматически синхронизировать и запускать игру при открытии»** или создайте ярлык с флагом `--auto` для запуска в один клик.
+#### 3. Связка ПК и телефона
+> **Важно:** выберите **один и тот же сервер** на ПК и телефоне (`RU (Yandex)` на обоих или `Global (Vercel)` на обоих).
 
----
+1. На ПК нажмите **«Связать устройство» → «Получить 6-значный код»**.
+2. На телефоне нажмите **«Связать» → «Ввести код с ПК»** и введите 6 цифр.
+3. Готово — теперь оба устройства синхронизируют один общий профиль.
 
-### 2. Android (без root, через Shizuku / Shizuku-Next)
-
-Начиная с Android 11, система закрывает обычным приложениям доступ к `/storage/emulated/0/Android/data/<пакет>`. Для чтения и записи сохранений используется бесплатный **Shizuku** (или форк **Shizuku-Next**).
-
-#### Разовая настройка Shizuku (1–2 минуты)
-1. Установите **Shizuku** или **Shizuku-Next** (с GitHub или Google Play).
-2. Включите **Для разработчиков** на телефоне (*Настройки → О телефоне → 7 раз нажмите по «Номер сборки»*).
-3. Зайдите в **Для разработчиков → Отладка по Wi-Fi** (Wireless debugging) и включите её.
-4. Откройте Shizuku → **Pairing / Сопряжение** → введите код из системного уведомления → вернитесь и нажмите **Start / Запустить**. Убедитесь, что статус — **Запущен / Running**.
-
-#### Установка лаунчера
-1. Установите `MewgenicsSyncLauncher.apk` на телефон.
-2. *(Если игра установлена только что)* запустите `Mewgenics` один раз, чтобы она создала папку сохранений.
-3. Откройте **Mewgenics Sync**:
-   - в карточке Shizuku нажмите **«Выдать доступ»** (статус должен стать **«Shizuku: подключён ✓»**);
-   - облачный профиль создастся автоматически при первом запуске.
-4. При нажатии **«Синхронизировать и играть»** в шторке появляется уведомление фонового сервиса:
-   - автоматически выгружает сейв при **закрытии игры**;
-   - автоматически выгружает сейв при **сворачивании игры в фон** (если файл изменился);
-   - содержит кнопки **«Загрузить сейчас»** и **«Остановить»**.
-
----
-
-### 3. Как связать ПК и телефон
-
-1. На **ПК** (или телефоне) нажмите **«Связать устройство» → «Получить 6-значный код»**. Код автоматически скопируется в буфер и действует 10 минут.
-2. На **втором устройстве** нажмите **«Связать» → «Ввести код с ПК»** и введите 6 цифр.
-3. Готово — код одноразовый, теперь оба устройства используют один изолированный облачный сейв.
-
----
-
-## Как работают конфликты
-
-Лаунчер запоминает хэш последней синхронизированной версии (`lastSyncedBundleSha256`):
-
-| Ситуация | Что произойдёт |
+### Как работают конфликты
+| Ситуация | Действие |
 | --- | --- |
-| Облако пустое | Локальный сейв автоматически загрузится в облако |
-| Локально нет `*.sav` | Облачный сейв автоматически скачается |
-| Изменилось только облако | Облачная версия скачается перед запуском |
-| Изменился только локальный сейв | Локальная версия загрузится в облако |
-| Изменились оба (или первый синк с разными сейвами) | Появится окно выбора: **Скачать с облака** / **Загрузить локальный** / **Без синка** |
+| Облако пустое | Локальный сейв автоматически загружается в облако |
+| Локально нет `*.sav` | Облачный сейв автоматически скачивается |
+| Изменилось только облако | Скачивается свежая версия перед запуском |
+| Изменился только локальный сейв | Загружается локальная версия |
+| Изменились оба | Окно выбора: **Скачать с облака** / **Загрузить локальный** / **Без синка** |
+
+### Сборка из исходников и свой сервер
+- **`server/`** — бэкенд для Vercel + Private Vercel Blob (`npm install && npm run typecheck && npm test`).
+- **`yandex-server/`** — бэкенд для Yandex Cloud Always Free (Cloud Functions + Object Storage + API Gateway, presigned S3 upload до 25 МБ). Пошаговый деплой: [yandex-server/DEPLOY_YANDEX.md](yandex-server/DEPLOY_YANDEX.md).
+- **`pc-launcher/`** — Python + `customtkinter` (`pip install -r requirements.txt`, `python test_pc_sync.py`, сборка через PyInstaller с `--collect-all customtkinter`).
+- **`android-launcher/`** — Kotlin + Shizuku AIDL (JDK 17, AGP `9.3.3`, Gradle `9.5.0`, `compileSdk = 37`, `buildToolsVersion = "36.0.0"`).
 
 ---
 
-## Частые вопросы (FAQ)
+## English
 
-**1. Перешёл с пиратки на лицензию в Steam — подхватятся ли сохранения?**
-Да. В режиме **«По умолчанию (Steam)»** автопоиск выбирает настоящий SteamID, а сами `.sav` файлы совместимы. Если нужно перенести старый сейв с телефона на новую Steam-установку: свяжите устройства кодом, нажмите **«Только скачать»** на ПК (предварительно один раз запустив Steam-версию, чтобы создалась папка нового SteamID).
+Free open-source launcher for automatic **Mewgenics** save synchronization between **PC (Steam or custom `.exe`)** and the **Android port (`ch.plum.mewgenics`)** without root.
 
-**2. Shizuku перестал работать после перезагрузки телефона.**
-Это ограничение Android для режима без root. Просто снова откройте Shizuku / Shizuku-Next и нажмите **Start** через «Отладку по Wi-Fi».
+### Features (v1.2.0)
 
-**3. Android-лаунчер не видит папку `saves`.**
-Убедитесь, что в **Настройках** указаны правильный пакет (`ch.plum.mewgenics`) и базовая папка (`/storage/emulated/0/Android/data/ch.plum.mewgenics`), а сама игра хотя бы раз запускалась на телефоне.
+- **Two built-in servers & automatic language switching in one app:**
+  - **`Global (Vercel)`** — global Vercel backend (English UI).
+  - **`RU (Yandex)`** — Yandex Cloud backend (works in Russia without VPN, Russian UI, supports saves up to **25 MB** via presigned S3 uploads).
+  - **`Custom`** — configure your own server URL and preferred language (`EN` / `RU`).
+  - *First launch automatically picks the server matching your OS language.*
+- **Zero-config, keyless sync.** Automatically provisions an isolated HMAC-signed cloud profile (`users/u_<id>/`) on first run.
+- **One-time 6-digit pairing code** to link PC and phone (expires in 10 minutes, deleted immediately upon use).
+- **Latest `*.sav` files only** (no `backups/` bloat).
+- **SQLite 3 integrity protection.** Every save is verified with `PRAGMA quick_check` before upload and after download, with atomic replacement and interactive conflict prompts.
+- **PC launch mode presets:** **Default (Steam)** (`steam://rungameid/686060`) or **Custom `.exe`**.
 
-**4. Хочу полностью сбросить облачный профиль на устройстве.**
-На ПК откройте **Настройки → «Создать новый чистый профиль синхронизации»** (локальные сохранения не удаляются).
+### Quick Start
 
----
+Download binaries from [GitHub Releases](https://github.com/MaksimESP/mewgenics-sync/releases):
+- **Windows:** `MewgenicsSyncLauncher.exe`
+- **Android:** `MewgenicsSyncLauncher.apk`
 
-## Для разработчиков: сборка из исходников и свой сервер
+#### 1. PC (Windows)
+1. Run `MewgenicsSyncLauncher.exe` — your isolated cloud profile is created automatically.
+2. Pick **`Global (Vercel)`** (English UI) or **`RU (Yandex)`** (Russian UI) at the top.
+3. In **Settings**, select **Default (Steam)** (`steam://rungameid/686060`) or **Custom `.exe`**. Saves in `%APPDATA%\Glaiel Games\Mewgenics\<SteamID>\saves` are detected automatically (real SteamID is prioritized in Steam mode).
+4. *(Recommended)* Disable **Steam Cloud** for Mewgenics (*Right-click game → Properties → General → Steam Cloud*) to prevent conflicts.
+5. Click **Sync & Play** (optional auto-launch toggle or `--auto` flag).
 
-### Структура репозитория
-- `server/` — Vercel Serverless API + `@vercel/blob` + веб-панель статуса.
-- `pc-launcher/` — Windows GUI-лаунчер (Python + `customtkinter`, сборка через PyInstaller).
-- `android-launcher/` — нативное Android-приложение (Kotlin + Shizuku AIDL).
+#### 2. Android (No Root, via Shizuku / Shizuku-Next)
+1. Install and start **Shizuku** or **Shizuku-Next** via Wireless Debugging.
+2. Install `MewgenicsSyncLauncher.apk`. If Mewgenics was just installed, open it once first so it creates its save folder.
+3. Open **Mewgenics Sync**, choose the same server as on PC, and tap **Grant access** in the Shizuku card.
+4. Tap **Sync & Play** — a foreground notification automatically uploads updated saves when the game closes or moves to background.
 
-### Сервер (Vercel + Private Vercel Blob)
-```bash
-cd server
-npm install
-npm run typecheck
-npm test
-```
-Деплой на Vercel:
-1. Создайте проект на [vercel.com](https://vercel.com) с Root Directory = `server`.
-2. В **Storage → Create Database → Blob** создайте **Private** хранилище и подключите к проекту (`BLOB_READ_WRITE_TOKEN` добавится автоматически).
-3. В **Settings → Environment Variables** задайте:
-   - `SYNC_TOKEN` — длинная случайная строка (секрет для HMAC-подписи токенов пользователей и legacy-мастер-ключ).
-   - `BLOB_ACCESS` = `private`.
-4. При желании укажите URL вашего сервера в настройках ПК/Android (*«Дополнительно → Сервер»*).
+#### 3. Linking PC and Phone
+> **Important:** Make sure both devices use the **same server** (`Global (Vercel)` on both or `RU (Yandex)` on both).
 
-### ПК-лаунчер (Windows)
-```powershell
-cd pc-launcher
-pip install -r requirements.txt
-python test_pc_sync.py
-python -m PyInstaller --noconfirm --onefile --windowed --name MewgenicsSyncLauncher --collect-all customtkinter mewgenics_launcher.py
-```
-Готовый файл появится в `pc-launcher/dist/MewgenicsSyncLauncher.exe`.
+1. On PC: **Link device → Get 6-digit code**.
+2. On Android: **Link → Enter code from PC** and type the 6 digits.
 
-### Android-лаунчер
-Требуются **JDK 17**, **Android SDK** (`platforms;android-37.0`, `build-tools;36.0.0`) и **Gradle 9.5.0** (AGP `9.3.3` со встроенным Kotlin).
-```powershell
-cd android-launcher
-gradle --no-daemon testDebugUnitTest assembleDebug
-```
-Готовый APK появится в `android-launcher/app/build/outputs/apk/debug/app-debug.apk`.
+### Conflict Handling
+| Scenario | Behavior |
+| --- | --- |
+| Cloud is empty | Local saves are uploaded automatically |
+| Local has no `*.sav` | Cloud saves are downloaded automatically |
+| Only cloud changed | Newer cloud saves are downloaded before launch |
+| Only local changed | Local saves are uploaded automatically |
+| Both changed | Prompt: **Download cloud** / **Upload local** / **Skip sync** |
+
+### Self-Hosting & Building from Source
+- **`server/`** — Vercel Serverless API + Private Vercel Blob (`npm install && npm run typecheck && npm test`).
+- **`yandex-server/`** — Yandex Cloud Always Free backend (Cloud Functions + Object Storage + API Gateway, presigned S3 uploads up to 25 MB). Guide: [yandex-server/DEPLOY_YANDEX.md](yandex-server/DEPLOY_YANDEX.md).
+- **`pc-launcher/`** — Python + `customtkinter` (`pip install -r requirements.txt`, `python test_pc_sync.py`, PyInstaller `--collect-all customtkinter`).
+- **`android-launcher/`** — Kotlin + Shizuku AIDL (JDK 17, AGP `9.3.3`, Gradle `9.5.0`, `compileSdk = 37`, `buildToolsVersion = "36.0.0"`).
+
+### Troubleshooting
+- **Shizuku stops after phone reboot:** open Shizuku / Shizuku-Next and tap **Start** via Wireless Debugging (Android limitation without root).
+- **Reset cloud profile:** on PC open **Settings → Create a new clean sync profile** (local saves are never deleted).
+- **PyInstaller false positives:** `.exe` is packaged with PyInstaller, so some antivirus engines may trigger false positives; all source code is open and reproducible.

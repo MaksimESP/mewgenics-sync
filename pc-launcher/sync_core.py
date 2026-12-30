@@ -19,7 +19,27 @@ from typing import Any, Callable
 import requests
 
 APP_NAME = "MewgenicsSync"
-DEFAULT_SERVER_URL = "https://mewgenics-sync.vercel.app"
+
+PRESET_RU = "ru"
+PRESET_GLOBAL = "global"
+PRESET_CUSTOM = "custom"
+
+GLOBAL_SERVER_URL = "https://mewgenics-sync.vercel.app"
+YANDEX_SERVER_URL = "https://d5dh2ghaacbbgbdso33o.sive1a5y.apigw.yandexcloud.net"
+DEFAULT_SERVER_URL = GLOBAL_SERVER_URL
+
+
+def default_preset_for_os() -> str:
+    try:
+        import locale
+
+        lang = (locale.getdefaultlocale()[0] or "").lower()
+        if lang.startswith("ru"):
+            return PRESET_RU
+    except Exception:
+        pass
+    return PRESET_GLOBAL
+
 STEAM_APP_ID = "686060"
 STEAM_RUN_URI = f"steam://rungameid/{STEAM_APP_ID}"
 CRACKED_STEAM_ID = "76561197960271872"
@@ -43,6 +63,46 @@ def get_config_path() -> Path:
 
 def get_state_path() -> Path:
     return get_app_data_dir() / "sync_state.json"
+
+
+def resolve_server_url(cfg: dict[str, Any]) -> str:
+    preset = str(cfg.get("server_preset") or PRESET_GLOBAL).lower()
+    if preset == PRESET_RU:
+        return (str(cfg.get("yandex_server_url") or "") or YANDEX_SERVER_URL).strip().rstrip("/")
+    if preset == PRESET_CUSTOM:
+        return str(cfg.get("custom_server_url") or cfg.get("server_url") or "").strip().rstrip("/")
+    return GLOBAL_SERVER_URL
+
+
+def resolve_language(cfg: dict[str, Any]) -> str:
+    preset = str(cfg.get("server_preset") or PRESET_GLOBAL).lower()
+    if preset == PRESET_RU:
+        return "ru"
+    if preset == PRESET_GLOBAL:
+        return "en"
+    custom_lang = str(cfg.get("custom_lang") or "ru").lower()
+    return "ru" if custom_lang == "ru" else "en"
+
+
+def get_active_token(cfg: dict[str, Any]) -> str:
+    preset = str(cfg.get("server_preset") or PRESET_GLOBAL).lower()
+    tokens = cfg.get("tokens")
+    if isinstance(tokens, dict):
+        tok = str(tokens.get(preset) or "").strip()
+        if tok:
+            return tok
+    return str(cfg.get("token") or "").strip() if preset == PRESET_GLOBAL and not isinstance(tokens, dict) else ""
+
+
+def set_active_token(cfg: dict[str, Any], token: str, preset: str | None = None) -> None:
+    target = (preset or str(cfg.get("server_preset") or PRESET_GLOBAL)).lower()
+    tokens = cfg.get("tokens")
+    if not isinstance(tokens, dict):
+        tokens = {PRESET_RU: "", PRESET_GLOBAL: "", PRESET_CUSTOM: ""}
+    tokens[target] = token.strip()
+    cfg["tokens"] = tokens
+    if target == str(cfg.get("server_preset") or PRESET_GLOBAL).lower():
+        cfg["token"] = token.strip()
 
 
 def _find_steam_library_paths() -> list[Path]:
@@ -138,29 +198,71 @@ def detect_default_paths(launch_mode: str = "steam") -> tuple[str, str]:
 
 
 def load_config() -> dict[str, Any]:
+    initial_preset = default_preset_for_os()
     default_cfg: dict[str, Any] = {
-        "server_url": DEFAULT_SERVER_URL,
+        "server_preset": initial_preset,
+        "server_url": YANDEX_SERVER_URL if initial_preset == PRESET_RU else GLOBAL_SERVER_URL,
+        "yandex_server_url": "",
+        "custom_server_url": "",
+        "custom_lang": "ru",
         "token": "",
+        "tokens": {PRESET_RU: "", PRESET_GLOBAL: "", PRESET_CUSTOM: ""},
         "device_name": f"PC ({os.environ.get('COMPUTERNAME', 'Windows')})",
-        "launch_mode": "steam",  # "steam" or "custom"
+        "launch_mode": "steam",
         "game_exe": "",
         "saves_dir": "",
         "saves_auto": True,
         "auto_launch": False,
     }
     path = get_config_path()
+    loaded_raw: dict[str, Any] = {}
     if path.is_file():
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                default_cfg.update(loaded)
+            parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed, dict):
+                loaded_raw = parsed
+                default_cfg.update(parsed)
         except Exception:
             pass
 
-    if not default_cfg.get("server_url"):
-        default_cfg["server_url"] = DEFAULT_SERVER_URL
+    # Migrate legacy single-token config -> per-server tokens map
+    if not isinstance(loaded_raw.get("tokens"), dict):
+        tokens = {PRESET_RU: "", PRESET_GLOBAL: "", PRESET_CUSTOM: ""}
+        legacy_url = str(loaded_raw.get("server_url") or GLOBAL_SERVER_URL).strip().rstrip("/")
+        legacy_token = str(loaded_raw.get("token") or "").strip()
+        if "server_preset" not in loaded_raw:
+            if not legacy_url or legacy_url == GLOBAL_SERVER_URL or "vercel.app" in legacy_url:
+                default_cfg["server_preset"] = PRESET_GLOBAL
+                tokens[PRESET_GLOBAL] = legacy_token
+            elif "apigw.yandexcloud.net" in legacy_url:
+                default_cfg["server_preset"] = PRESET_RU
+                default_cfg["yandex_server_url"] = legacy_url
+                tokens[PRESET_RU] = legacy_token
+            else:
+                default_cfg["server_preset"] = PRESET_CUSTOM
+                default_cfg["custom_server_url"] = legacy_url
+                tokens[PRESET_CUSTOM] = legacy_token
+        else:
+            p = str(default_cfg["server_preset"]).lower()
+            if p in tokens:
+                tokens[p] = legacy_token
+        default_cfg["tokens"] = tokens
+    else:
+        tokens = {PRESET_RU: "", PRESET_GLOBAL: "", PRESET_CUSTOM: ""}
+        for k, v in loaded_raw["tokens"].items():
+            if k in tokens:
+                tokens[k] = str(v or "").strip()
+        default_cfg["tokens"] = tokens
+
+    if default_cfg.get("server_preset") not in (PRESET_RU, PRESET_GLOBAL, PRESET_CUSTOM):
+        default_cfg["server_preset"] = PRESET_GLOBAL
+    if default_cfg.get("custom_lang") not in ("ru", "en"):
+        default_cfg["custom_lang"] = "ru"
     if default_cfg.get("launch_mode") not in ("steam", "custom"):
         default_cfg["launch_mode"] = "steam"
+
+    default_cfg["server_url"] = resolve_server_url(default_cfg)
+    default_cfg["token"] = get_active_token(default_cfg)
 
     default_exe, default_saves = detect_default_paths(launch_mode=str(default_cfg["launch_mode"]))
     if not default_cfg.get("game_exe") and default_exe:
@@ -172,29 +274,65 @@ def load_config() -> dict[str, Any]:
 
 
 def save_config(cfg: dict[str, Any]) -> None:
+    cfg["server_url"] = resolve_server_url(cfg)
+    cfg["token"] = get_active_token(cfg)
     path = get_config_path()
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)
 
 
-def load_state() -> dict[str, Any]:
+def _read_raw_state() -> dict[str, Any]:
     path = get_state_path()
     if path.is_file():
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
                 return data
         except Exception:
             pass
+    return {"last_synced_bundle_sha256": "", "by_server": {}}
+
+
+def _write_raw_state(data: dict[str, Any]) -> None:
+    path = get_state_path()
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_state(server_url: str | None = None) -> dict[str, Any]:
+    raw = _read_raw_state()
+    if not server_url:
+        return raw
+    key = server_url.strip().rstrip("/")
+    by_server = raw.get("by_server")
+    if isinstance(by_server, dict) and key in by_server and isinstance(by_server[key], dict):
+        return by_server[key]
+    # Backwards-compatible fallback for legacy state on Global Vercel
+    if key == GLOBAL_SERVER_URL and raw.get("last_synced_bundle_sha256"):
+        return {
+            "last_synced_bundle_sha256": str(raw.get("last_synced_bundle_sha256") or ""),
+            "last_sync_at": raw.get("last_sync_at", 0),
+        }
     return {"last_synced_bundle_sha256": ""}
 
 
-def save_state(state: dict[str, Any]) -> None:
-    path = get_state_path()
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+def save_state(state: dict[str, Any], server_url: str | None = None) -> None:
+    if not server_url:
+        _write_raw_state(state)
+        return
+    raw = _read_raw_state()
+    by_server = raw.get("by_server")
+    if not isinstance(by_server, dict):
+        by_server = {}
+    key = server_url.strip().rstrip("/")
+    by_server[key] = state
+    raw["by_server"] = by_server
+    if key == GLOBAL_SERVER_URL:
+        raw["last_synced_bundle_sha256"] = str(state.get("last_synced_bundle_sha256") or "")
+        raw["last_sync_at"] = state.get("last_sync_at", 0)
+    _write_raw_state(raw)
 
 
 def sha256_file(path: Path) -> str:
@@ -365,42 +503,46 @@ class ConflictError(SyncError):
 
 
 def register_new_account(server_url: str, timeout: float = 20.0) -> dict[str, str]:
-    base = (server_url or DEFAULT_SERVER_URL).strip().rstrip("/")
+    base = (server_url or "").strip().rstrip("/")
+    if not base:
+        raise SyncError("Server URL is not configured")
     try:
         resp = requests.post(f"{base}/api/auth/register", timeout=timeout)
     except requests.RequestException as e:
-        raise SyncError(f"Ошибка сети при создании профиля: {e}") from e
+        raise SyncError(f"Network error during registration: {e}") from e
     if not resp.ok:
-        raise SyncError(f"Не удалось создать профиль: HTTP {resp.status_code} {resp.text[:200]}")
+        raise SyncError(f"Registration failed: HTTP {resp.status_code} {resp.text[:200]}")
     data = resp.json()
     token = str(data.get("token") or "").strip()
     if not token:
-        raise SyncError("Сервер не вернул токен")
+        raise SyncError("Server did not return a token")
     return {"userId": str(data.get("userId") or ""), "token": token}
 
 
 def claim_pair_code(server_url: str, code: str, timeout: float = 20.0) -> str:
-    base = (server_url or DEFAULT_SERVER_URL).strip().rstrip("/")
+    base = (server_url or "").strip().rstrip("/")
+    if not base:
+        raise SyncError("Server URL is not configured")
     cleaned = re.sub(r"[\s\-]+", "", code or "")
     if not re.fullmatch(r"\d{6}", cleaned):
-        raise SyncError("Введите 6-значный код")
+        raise SyncError("Enter a 6-digit code")
     try:
         resp = requests.post(f"{base}/api/pair/claim", json={"code": cleaned}, timeout=timeout)
     except requests.RequestException as e:
-        raise SyncError(f"Ошибка сети при привязке: {e}") from e
+        raise SyncError(f"Network error during pairing: {e}") from e
     if resp.status_code == 404:
-        raise SyncError("Код не найден или уже истёк")
+        raise SyncError("Code not found or expired")
     if not resp.ok:
-        raise SyncError(f"Ошибка привязки: HTTP {resp.status_code} {resp.text[:200]}")
+        raise SyncError(f"Pairing failed: HTTP {resp.status_code} {resp.text[:200]}")
     token = str((resp.json() or {}).get("token") or "").strip()
     if not token:
-        raise SyncError("Сервер не вернул токен")
+        raise SyncError("Server did not return a token")
     return token
 
 
 class SyncClient:
     def __init__(self, server_url: str, token: str, device_name: str = "PC", timeout: float = 20.0):
-        self.server_url = (server_url or DEFAULT_SERVER_URL).strip().rstrip("/")
+        self.server_url = (server_url or "").strip().rstrip("/")
         self.token = token.strip()
         self.device_name = device_name.strip() or "PC"
         self.timeout = timeout
@@ -411,9 +553,9 @@ class SyncClient:
 
     def _request_with_retry(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         if not self.server_url:
-            raise SyncError("Не указан адрес сервера Vercel")
+            raise SyncError("Server URL is not configured")
         if not self.token:
-            raise SyncError("Не создан профиль синхронизации (нет токена)")
+            raise SyncError("Sync profile is not created yet (missing token)")
 
         url = f"{self.server_url}{path}"
         headers = self._headers()
@@ -433,33 +575,33 @@ class SyncClient:
                 if attempt < 2:
                     time.sleep(0.7 * (attempt + 1))
                     continue
-                raise SyncError(f"Ошибка сети: {e}") from e
-        raise SyncError(f"Ошибка сети: {last_err}")
+                raise SyncError(f"Network error: {e}") from e
+        raise SyncError(f"Network error: {last_err}")
 
     def create_pair_code(self) -> dict[str, Any]:
         resp = self._request_with_retry("POST", "/api/pair/create")
         if resp.status_code == 401:
-            raise SyncError("Неверный токен доступа (401)")
+            raise SyncError("Invalid access token (401)")
         if not resp.ok:
-            raise SyncError(f"Ошибка создания кода: HTTP {resp.status_code} {resp.text[:200]}")
+            raise SyncError(f"Pair code error: HTTP {resp.status_code} {resp.text[:200]}")
         return resp.json()
 
     def get_meta(self) -> dict[str, Any]:
         resp = self._request_with_retry("GET", "/api/meta", headers={"Cache-Control": "no-store"})
         if resp.status_code == 401:
-            raise SyncError("Неверный токен доступа (401)")
+            raise SyncError("Invalid access token (401)")
         if not resp.ok:
-            raise SyncError(f"Ошибка получения метаданных: HTTP {resp.status_code} {resp.text[:200]}")
+            raise SyncError(f"Metadata error: HTTP {resp.status_code} {resp.text[:200]}")
         return resp.json()
 
     def download_saves(self) -> bytes:
         resp = self._request_with_retry("GET", "/api/saves", headers={"Cache-Control": "no-store"})
         if resp.status_code == 401:
-            raise SyncError("Неверный токен доступа (401)")
+            raise SyncError("Invalid access token (401)")
         if resp.status_code == 404:
-            raise SyncError("В облаке нет сохранений (404)")
+            raise SyncError("No saves in cloud (404)")
         if not resp.ok:
-            raise SyncError(f"Ошибка скачивания сейва: HTTP {resp.status_code} {resp.text[:200]}")
+            raise SyncError(f"Download error: HTTP {resp.status_code} {resp.text[:200]}")
         return resp.content
 
     def _upload_presigned(
@@ -477,16 +619,16 @@ class SyncClient:
         if resp.status_code == 404:
             return None
         if resp.status_code == 401:
-            raise SyncError("Неверный токен доступа (401)")
+            raise SyncError("Invalid access token (401)")
         if resp.status_code == 409:
             data = resp.json() if resp.content else {}
-            raise ConflictError("Конфликт версий в облаке", data.get("serverMeta") or {})
+            raise ConflictError("Cloud version conflict", data.get("serverMeta") or {})
         if not resp.ok:
-            raise SyncError(f"Ошибка получения ссылки загрузки: HTTP {resp.status_code} {resp.text[:200]}")
+            raise SyncError(f"Upload URL error: HTTP {resp.status_code} {resp.text[:200]}")
 
         upload_url = str((resp.json() or {}).get("uploadUrl") or "").strip()
         if not upload_url:
-            raise SyncError("Сервер не вернул uploadUrl")
+            raise SyncError("Server did not return uploadUrl")
 
         try:
             # IMPORTANT: Do NOT send Authorization header to S3 presigned URL
@@ -497,9 +639,9 @@ class SyncClient:
                 timeout=max(self.timeout, 60.0),
             )
         except requests.RequestException as e:
-            raise SyncError(f"Ошибка прямой загрузки в хранилище: {e}") from e
+            raise SyncError(f"Direct storage upload failed: {e}") from e
         if not put_resp.ok:
-            raise SyncError(f"Ошибка прямой загрузки в хранилище: HTTP {put_resp.status_code}")
+            raise SyncError(f"Direct storage upload failed: HTTP {put_resp.status_code}")
 
         commit_payload: dict[str, Any] = {
             "device": self.device_name,
@@ -511,12 +653,12 @@ class SyncClient:
             commit_payload["expectedSha256"] = expected_sha256
         commit_resp = self._request_with_retry("POST", "/api/saves/commit", json=commit_payload)
         if commit_resp.status_code == 401:
-            raise SyncError("Неверный токен доступа (401)")
+            raise SyncError("Invalid access token (401)")
         if commit_resp.status_code == 409:
             data = commit_resp.json() if commit_resp.content else {}
-            raise ConflictError("Конфликт версий в облаке", data.get("serverMeta") or {})
+            raise ConflictError("Cloud version conflict", data.get("serverMeta") or {})
         if not commit_resp.ok:
-            raise SyncError(f"Ошибка фиксации загрузки: HTTP {commit_resp.status_code} {commit_resp.text[:200]}")
+            raise SyncError(f"Commit error: HTTP {commit_resp.status_code} {commit_resp.text[:200]}")
         return commit_resp.json()
 
     def upload_saves(
@@ -551,12 +693,12 @@ class SyncClient:
             if res is not None:
                 return res
         if resp.status_code == 401:
-            raise SyncError("Неверный токен доступа (401)")
+            raise SyncError("Invalid access token (401)")
         if resp.status_code == 409:
             data = resp.json() if resp.content else {}
-            raise ConflictError("Конфликт версий в облаке", data.get("serverMeta") or {})
+            raise ConflictError("Cloud version conflict", data.get("serverMeta") or {})
         if not resp.ok:
-            raise SyncError(f"Ошибка загрузки сейва: HTTP {resp.status_code} {resp.text[:200]}")
+            raise SyncError(f"Upload error: HTTP {resp.status_code} {resp.text[:200]}")
         return resp.json()
 
 
@@ -605,10 +747,13 @@ def perform_pull(client: SyncClient, saves_dir: str | Path, cloud_meta: dict[str
     if cloud_meta is None:
         cloud_meta = client.get_meta()
     if not cloud_meta.get("exists"):
-        raise SyncError("В облаке пока нет сохранений")
+        raise SyncError("No saves in cloud yet")
     zip_bytes = client.download_saves()
     new_snap = unpack_and_replace_saves(zip_bytes, saves_dir)
-    save_state({"last_synced_bundle_sha256": new_snap.bundle_sha256, "last_sync_at": int(time.time() * 1000)})
+    save_state(
+        {"last_synced_bundle_sha256": new_snap.bundle_sha256, "last_sync_at": int(time.time() * 1000)},
+        server_url=client.server_url,
+    )
     return new_snap
 
 
@@ -621,7 +766,10 @@ def perform_push(
     snap = scan_saves(saves_dir)
     zip_bytes, snap = pack_saves_zip(saves_dir, snap)
     meta = client.upload_saves(zip_bytes, snap, expected_sha256=expected_sha256, force=force)
-    save_state({"last_synced_bundle_sha256": snap.bundle_sha256, "last_sync_at": int(time.time() * 1000)})
+    save_state(
+        {"last_synced_bundle_sha256": snap.bundle_sha256, "last_sync_at": int(time.time() * 1000)},
+        server_url=client.server_url,
+    )
     return snap, meta
 
 
@@ -635,46 +783,49 @@ def pre_launch_sync(
         if status_cb:
             status_cb(msg)
 
-    log("Проверка облака...")
+    log("Checking cloud...")
     local_snap = scan_saves(saves_dir)
     cloud_meta = client.get_meta()
-    state = load_state()
+    state = load_state(server_url=client.server_url)
     last_sha = str(state.get("last_synced_bundle_sha256") or "")
 
     action = decide_pre_launch_action(local_snap, cloud_meta, last_sha)
     if action == "noop":
         if cloud_meta.get("exists") and local_snap.files:
-            save_state({"last_synced_bundle_sha256": local_snap.bundle_sha256, "last_sync_at": int(time.time() * 1000)})
-        log("Сохранения уже синхронизированы")
+            save_state(
+                {"last_synced_bundle_sha256": local_snap.bundle_sha256, "last_sync_at": int(time.time() * 1000)},
+                server_url=client.server_url,
+            )
+        log("Already in sync")
         return "noop", local_snap
 
     if action == "download":
-        log("Скачивание более свежего сохранения из облака...")
+        log("Downloading newer save from cloud...")
         new_snap = perform_pull(client, saves_dir, cloud_meta)
-        log("Сохранение скачано и проверено (SQLite OK)")
+        log("Save downloaded and verified (SQLite OK)")
         return "download", new_snap
 
     if action == "upload":
-        log("Загрузка локального сохранения в облако...")
+        log("Uploading local save to cloud...")
         expected = str(cloud_meta.get("bundleSha256") or "") if cloud_meta.get("exists") else None
         try:
             perform_push(client, saves_dir, expected_sha256=expected, force=False)
-            log("Локальное сохранение загружено в облако")
+            log("Local save uploaded to cloud")
             return "upload", local_snap
         except ConflictError as ce:
             cloud_meta = ce.server_meta
 
     choice = conflict_resolver(local_snap, cloud_meta)
     if choice == "download":
-        log("Скачивание облачной версии (по вашему выбору)...")
+        log("Downloading cloud version...")
         new_snap = perform_pull(client, saves_dir, cloud_meta)
-        log("Облачное сохранение установлено")
+        log("Cloud save installed")
         return "download", new_snap
     if choice == "upload":
-        log("Загрузка локальной версии в облако (перезапись)...")
+        log("Uploading local version (overwrite)...")
         perform_push(client, saves_dir, force=True)
-        log("Локальное сохранение загружено в облако")
+        log("Local save uploaded to cloud")
         return "upload", local_snap
 
-    log("Запуск без синхронизации")
+    log("Launching without sync")
     return "skip", local_snap

@@ -17,15 +17,15 @@
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:layout_marginBottom="16dp">
+            android:layout_marginBottom="12dp">
 
             <TextView
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="Mewgenics Sync"
+                android:text="@string/header_title"
                 android:textColor="@color/text_primary"
-                android:textSize="24sp"
+                android:textSize="22sp"
                 android:textStyle="bold" />
 
             <com.google.android.material.button.MaterialButton
@@ -34,7 +34,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginEnd="6dp"
-                android:text="Связать"
+                android:text="@string/btn_pair"
                 android:backgroundTint="@color/btn_secondary"
                 android:textColor="@color/text_primary" />
 
@@ -43,10 +43,38 @@
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Настройки"
+                android:text="@string/btn_settings"
                 android:backgroundTint="@color/btn_secondary"
                 android:textColor="@color/text_primary" />
         </LinearLayout>
+
+        <!-- Server / Language Switcher -->
+        <com.google.android.material.button.MaterialButtonToggleGroup
+            android:id="@+id/serverToggleGroup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            app:singleSelection="true"
+            app:selectionRequired="true">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnPresetRu"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/preset_ru"
+                android:textColor="@color/text_primary" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnPresetGlobal"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/preset_global"
+                android:textColor="@color/text_primary" />
+        </com.google.android.material.button.MaterialButtonToggleGroup>
 
         <!-- Shizuku Card -->
         <com.google.android.material.card.MaterialCardView
@@ -70,7 +98,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Shizuku: проверка..."
+                    android:text="@string/shizuku_checking"
                     android:textColor="@color/text_primary"
                     android:textSize="14sp" />
 
@@ -78,7 +106,7 @@
                     android:id="@+id/shizukuBtn"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Выдать"
+                    android:text="@string/btn_grant_shizuku"
                     android:backgroundTint="@color/btn_secondary"
                     android:textColor="@color/text_primary" />
             </LinearLayout>
@@ -104,7 +132,7 @@
                     android:id="@+id/statusText"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Готов к синхронизации"
+                    android:text="@string/status_ready"
                     android:textColor="@color/green_ok"
                     android:textSize="15sp"
                     android:textStyle="bold"
@@ -114,7 +142,7 @@
                     android:id="@+id/localInfo"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Локально: —"
+                    android:text="@string/local_placeholder"
                     android:textColor="@color/text_primary"
                     android:textSize="12sp"
                     android:layout_marginBottom="8dp" />
@@ -123,7 +151,7 @@
                     android:id="@+id/cloudInfo"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Облако: не проверено"
+                    android:text="@string/cloud_unchecked"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -135,7 +163,7 @@
             android:layout_width="match_parent"
             android:layout_height="56dp"
             android:layout_marginBottom="10dp"
-            android:text="Синхронизировать и играть"
+            android:text="@string/btn_play"
             android:textSize="16sp"
             android:textStyle="bold"
             android:backgroundTint="@color/accent"
@@ -155,7 +183,7 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:layout_marginEnd="6dp"
-                android:text="Скачать"
+                android:text="@string/btn_pull"
                 android:backgroundTint="@color/btn_secondary"
                 android:textColor="@color/text_primary" />
 
@@ -165,7 +193,7 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:layout_marginEnd="6dp"
-                android:text="Загрузить"
+                android:text="@string/btn_push"
                 android:backgroundTint="@color/btn_secondary"
                 android:textColor="@color/text_primary" />
 
@@ -173,7 +201,7 @@
                 android:id="@+id/refreshBtn"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Обновить"
+                android:text="@string/btn_refresh"
                 android:backgroundTint="@color/btn_secondary"
                 android:textColor="@color/text_primary" />
         </LinearLayout>

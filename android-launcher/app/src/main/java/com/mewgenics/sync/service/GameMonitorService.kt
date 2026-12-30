@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -25,6 +26,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 class GameMonitorService : Service() {
 
@@ -37,6 +39,15 @@ class GameMonitorService : Service() {
     private var savesDir: String = ""
     private var lastUploadedSha: String = ""
     private var skipAutoUpload: Boolean = false
+
+    private fun locCtx(): Context {
+        val cfg = Configuration(resources.configuration)
+        cfg.setLocale(Locale.forLanguageTag(prefs.languageCode))
+        return createConfigurationContext(cfg)
+    }
+
+    private fun str(resId: Int, vararg args: Any): String =
+        if (args.isEmpty()) locCtx().getString(resId) else locCtx().getString(resId, *args)
 
     override fun onCreate() {
         super.onCreate()
@@ -54,7 +65,7 @@ class GameMonitorService : Service() {
             }
             ACTION_UPLOAD_NOW -> {
                 scope.launch {
-                    uploadIfChanged(force = true, reason = "Загрузка по кнопке")
+                    uploadIfChanged(force = true, reason = str(R.string.reason_manual))
                 }
                 return START_STICKY
             }
@@ -64,7 +75,7 @@ class GameMonitorService : Service() {
         lastUploadedSha = intent?.getStringExtra(EXTRA_PRE_SHA) ?: prefs.lastSyncedBundleSha256
         skipAutoUpload = intent?.getBooleanExtra(EXTRA_SKIP_AUTO_UPLOAD, false) ?: false
 
-        val notification = buildNotification("Отслеживание игры ${prefs.gamePackage}...")
+        val notification = buildNotification(str(R.string.notif_tracking, prefs.gamePackage))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -81,6 +92,8 @@ class GameMonitorService : Service() {
             var sawRunning = false
             var launchWaitCycles = 0
             val pkg = prefs.gamePackage
+            val exitReason = str(R.string.reason_exit)
+            val bgReason = str(R.string.reason_background)
 
             while (isActive) {
                 delay(3000L)
@@ -94,25 +107,22 @@ class GameMonitorService : Service() {
                     sawRunning = true
                     val inForeground = svc.isPackageInForeground(pkg)
                     if (!inForeground && !skipAutoUpload && savesDir.isNotEmpty()) {
-                        // Game moved to background — flush & upload if save hash changed
                         delay(2000L)
-                        uploadIfChanged(force = false, reason = "игра в фоне")
+                        uploadIfChanged(force = false, reason = bgReason)
                     }
                 } else if (sawRunning) {
-                    // Game exited cleanly
-                    updateNotification("Игра закрыта. Проверка сохранений...")
+                    updateNotification(str(R.string.notif_game_closed_checking))
                     delay(1500L)
                     if (!skipAutoUpload) {
-                        uploadIfChanged(force = false, reason = "выход из игры")
+                        uploadIfChanged(force = false, reason = exitReason)
                     } else {
-                        postFinalNotification("Игра закрыта (автосинк был пропущен)")
+                        postFinalNotification(str(R.string.notif_game_closed_skipped))
                     }
                     stopMonitoring()
                     return@launch
                 } else {
                     launchWaitCycles++
                     if (launchWaitCycles > 20) {
-                        // Game never appeared after 60s
                         stopMonitoring()
                         return@launch
                     }
@@ -122,9 +132,10 @@ class GameMonitorService : Service() {
     }
 
     private suspend fun uploadIfChanged(force: Boolean, reason: String) {
+        val isExit = reason == str(R.string.reason_exit)
         val svc = shizukuManager.ensureConnected(8000L)
         if (svc == null) {
-            updateNotification("Shizuku недоступен — не удалось загрузить сейв")
+            updateNotification(str(R.string.notif_shizuku_unavailable))
             return
         }
         try {
@@ -133,13 +144,13 @@ class GameMonitorService : Service() {
             if (snap.files.isEmpty()) return
 
             if (!force && snap.bundleSha256 == lastUploadedSha) {
-                if (reason == "выход из игры") {
-                    postFinalNotification("Сейв без изменений — всё синхронизировано")
+                if (isExit) {
+                    postFinalNotification(str(R.string.notif_unchanged))
                 }
                 return
             }
 
-            updateNotification("Проверка SQLite и загрузка ($reason)...")
+            updateNotification(str(R.string.notif_verifying_upload, reason))
             val expected = lastUploadedSha.ifBlank { null }
             val (pushedSnap, _) = syncEngine.performPush(
                 svc,
@@ -148,17 +159,17 @@ class GameMonitorService : Service() {
                 force = force,
             )
             lastUploadedSha = pushedSnap.bundleSha256
-            val msg = "Сейв загружен в облако ($reason)"
-            if (reason == "выход из игры") {
+            val msg = str(R.string.notif_uploaded_reason, reason)
+            if (isExit) {
                 postFinalNotification(msg)
             } else {
                 updateNotification(msg)
             }
-        } catch (ce: ConflictException) {
-            postFinalNotification("Конфликт в облаке! Откройте лаунчер для выбора версии.")
+        } catch (_: ConflictException) {
+            postFinalNotification(str(R.string.notif_conflict))
         } catch (t: Throwable) {
-            val msg = "Ошибка загрузки: ${t.message}"
-            if (reason == "выход из игры") {
+            val msg = str(R.string.notif_upload_error, t.message ?: "")
+            if (isExit) {
                 postFinalNotification(msg)
             } else {
                 updateNotification(msg)
@@ -187,10 +198,10 @@ class GameMonitorService : Service() {
             val nm = getSystemService(NotificationManager::class.java)
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "Синхронизация Mewgenics",
+                str(R.string.notif_channel_name),
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Отслеживание игры для автовыгрузки сохранений"
+                description = str(R.string.notif_channel_desc)
             }
             nm.createNotificationChannel(ch)
         }
@@ -215,12 +226,12 @@ class GameMonitorService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_sync_notif)
-            .setContentTitle("Mewgenics Sync")
+            .setContentTitle(str(R.string.app_name))
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(openIntent)
-            .addAction(0, "Загрузить сейчас", uploadIntent)
-            .addAction(0, "Остановить", stopIntent)
+            .addAction(0, str(R.string.notif_action_upload), uploadIntent)
+            .addAction(0, str(R.string.notif_action_stop), stopIntent)
             .build()
     }
 
@@ -238,7 +249,7 @@ class GameMonitorService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         val notif = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_sync_notif)
-            .setContentTitle("Mewgenics Sync")
+            .setContentTitle(str(R.string.app_name))
             .setContentText(text)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
